@@ -11,19 +11,24 @@ against the real ELF relocation table). GPIO map confirmed on real
 hardware: gpio42/81 = IR-cut filter relay, gpio5 = IR LED, gpio65 =
 DANGER, crashes the camera, never touch it.
 
-Tested on real hardware same session: the day/night MECHANISM works
-correctly (IR-cut, IR LED, live chroma_mode toggle all confirmed - a real
-black-and-white IR-lit image on switch to night). One bug found+fixed
-same session: initial luminance thresholds (from anyka_cfg.ini's
-[v2_soft_ps], 9000000/4300000) were wrong by 3-4 orders of magnitude vs
-real observed lumi readings (~300-16384) - system got stuck on NIGHT even
-in bright light. Fixed by switching to [autoir]'s day_min=1200/
-night_max=800, which match the observed range. Rebuilt and repackaged.
+Day/night MECHANISM confirmed working on real hardware (IR-cut, IR LED,
+live chroma_mode toggle all correct - real black-and-white IR-lit image on
+switch to night). Two logic bugs found+fixed on the luminance comparison
+itself, both from real-hardware testing:
+1. Threshold scale was 3-4 orders of magnitude too large (used
+   anyka_cfg.ini's [v2_soft_ps] values by mistake) - fixed to [autoir]'s
+   day_min=1200/night_max=800.
+2. ak_vpss_get_cur_lumi's value is INVERTED vs normal luminance semantics
+   - bigger number means DARKER, not brighter (confirmed: lights off
+   ~16000, lights on ~400 - traced to the value being derived from AE
+   exposure-TIME stats, not a direct light reading). Comparison direction
+   flipped accordingly.
+Also shortened the debounce from the real firmware's 30 minutes to 5
+seconds per explicit user request (too slow for active testing).
 
-NEXT STEP: deploy the threshold fix and confirm a real day<->night
-transition works (cover the sensor or toggle room lights, watch the
-"[ir] lumi=... mode=..." log lines) - this specific fix has not yet been
-tested on hardware.
+Rebuilt and repackaged (dist/anyka_rtsp_poc). NEXT STEP: deploy and
+confirm a real day<->night transition works correctly in both directions -
+this specific inversion+debounce fix has not yet been tested on hardware.
 
 Full history: see PROJECT_STATE.md in the parent tuya/ directory, and
-memory file rtsp-poc-vi-dev-attr-crash-fix.md.
+memory file rtsp-poc-vi-dev-attr-crash-fix.md (20 rounds now).

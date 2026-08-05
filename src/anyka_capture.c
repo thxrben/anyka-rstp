@@ -86,24 +86,34 @@ static pthread_mutex_t g_sdk_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define GPIO_IRCUT_B 81
 #define GPIO_IR_LED 5
 
-/* Real thresholds from /etc/config/anyka_cfg.ini's [autoir] section:
- * day_min=1200 / night_max=800. CORRECTED 2026-08-06 - this file previously
- * used [v2_soft_ps]'s day_to_night_lum=9000000/night_to_day_lum=4300000,
- * reasoning (wrongly) that those were "the same scale" ak_vpss_get_cur_lumi
- * actually returns. That was a plain analysis error, caught on real
- * hardware: observed lumi readings in the log ranged ~300-16000 (bright
- * room: 16384; indoor lighting: 300-450) - nowhere near 4-9 million, off
- * by 3-4 orders of magnitude, not "the same scale" at all. With thresholds
- * that large the system could never conclude "day" no matter how bright
- * the actual scene was (confirmed: got stuck on NIGHT even after the user
- * turned their lights on). [autoir]'s day_min/night_max (1200/800) sit
- * right in the observed value range instead - used now. */
-#define LUMI_DAY_TO_NIGHT 1200 /* [autoir] day_min - lumi above this is day */
-#define LUMI_NIGHT_TO_DAY 800  /* [autoir] night_max - lumi below this is night */
+/* Threshold VALUES from /etc/config/anyka_cfg.ini's [autoir] section:
+ * day_min=1200 / night_max=800 (sit right in the observed lumi range - an
+ * earlier, since-corrected version of this file used [v2_soft_ps]'s
+ * thresholds instead, which were 3-4 orders of magnitude too large).
+ *
+ * DIRECTION corrected 2026-08-06 (second pass): ak_vpss_get_cur_lumi's
+ * value is INVERTED relative to normal "luminance" semantics - it goes UP
+ * as the scene gets DARKER, not brighter. Confirmed directly by the user
+ * on real hardware: lights OFF (dark) -> lumi ~16000, lights ON (bright)
+ * -> lumi ~400. This tracks with isp_get_cur_lum_factor's own decompile
+ * (libplat_vpss.so 0x1f1e0): it derives its return value from AE
+ * exposure-TIME statistics (get_aestat/AK_ISP_get_ae_run_info), and a
+ * darker scene needs a LONGER exposure - so a larger "lum_factor" number
+ * more likely reflects more exposure/gain being applied, not more light
+ * hitting the sensor. The [autoir] names ("day_min"/"night_max") assume
+ * normal brightness-like semantics and are misleading here once you
+ * account for the inversion - kept as source-of-truth VALUES only, the
+ * comparison direction below is what actually matters. */
+#define LUMI_NIGHT_THRESHOLD 1200 /* lumi ABOVE this -> dark -> night */
+#define LUMI_DAY_THRESHOLD   800  /* lumi BELOW this -> bright -> day */
 #define LUMI_POLL_MS 2000
-/* [autoir]'s lock_time=1800000 (30 minutes, milliseconds) - the real
- * firmware's own minimum-interval-between-switches debounce. */
-#define MIN_SWITCH_INTERVAL_S (1800000 / 1000)
+/* [autoir]'s lock_time=1800000 (30 minutes) is the real firmware's own
+ * debounce, presumably tuned for a deployed product avoiding visible
+ * flicker/relay wear over long unattended operation - way too slow for
+ * active testing/development. Shortened to 5s per explicit user request
+ * (2026-08-06); revisit if real-world flapping near the threshold becomes
+ * a problem. */
+#define MIN_SWITCH_INTERVAL_S 5
 
 static int g_is_night = -1; /* -1 = uninitialized, 0 = day, 1 = night */
 static time_t g_last_switch = 0;
@@ -226,11 +236,11 @@ static void *daynight_thread(void *arg) {
 
         if (lumi_ret == 0 && lumi >= 0) {
             int should_be_night;
-            if (lumi >= LUMI_NIGHT_TO_DAY && lumi <= LUMI_DAY_TO_NIGHT) {
+            if (lumi >= LUMI_DAY_THRESHOLD && lumi <= LUMI_NIGHT_THRESHOLD) {
                 /* Hysteresis zone: stay in whatever mode we're already in. */
                 should_be_night = (g_is_night == 1);
             } else {
-                should_be_night = (lumi < LUMI_NIGHT_TO_DAY);
+                should_be_night = (lumi > LUMI_NIGHT_THRESHOLD);
             }
 
             if (g_is_night == -1) {
