@@ -1,0 +1,4 @@
+build/
+dist/
+third_party/anyka_libs/
+third_party/extra_libs/
