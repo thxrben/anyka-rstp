@@ -66,5 +66,13 @@ target_link_libraries(anyka_rtsp_poc PRIVATE
     pthread
     rt
     dl
+    m
 )
-target_link_options(anyka_rtsp_poc PRIVATE "-Wl,-rpath-link,${ANYKA_LIBS_DIR}")
+target_link_options(anyka_rtsp_poc PRIVATE
+    "-Wl,-rpath-link,${ANYKA_LIBS_DIR}"
+    # Some Anyka .so files (float/double math, e.g. libakaudiocodec.so) need
+    # libgcc helper symbols (like __aeabi_ul2d) visible as DSO-referenceable;
+    # the static libgcc.a marks them hidden, which the linker rejects
+    # ("referenced by DSO") - use the shared libgcc instead.
+    "-shared-libgcc"
+)

@@ -16,8 +16,11 @@ fi
 rm -rf "$POC_ROOT/dist"
 mkdir -p "$POC_ROOT/dist/lib"
 cp "$POC_ROOT/build/anyka_rtsp_poc" "$POC_ROOT/dist/"
-cp "$POC_ROOT/third_party/extra_libs/"*.so "$POC_ROOT/dist/lib/" 2>/dev/null || \
+if [ -d "$POC_ROOT/third_party/extra_libs" ] && [ -n "$(ls -A "$POC_ROOT/third_party/extra_libs" 2>/dev/null)" ]; then
+    cp "$POC_ROOT/third_party/extra_libs/"* "$POC_ROOT/dist/lib/"
+else
     echo "WARNING: no extra libs found in third_party/extra_libs - run deploy/fetch_libs.sh first" >&2
+fi
 
 cat > "$POC_ROOT/dist/run_rtsp_poc.sh" << 'EOF'
 #!/bin/sh

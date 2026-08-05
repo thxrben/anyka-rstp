@@ -42,6 +42,27 @@ keeps surfacing).
   expect NVR auto-discovery to find it.
 - **Not tested on real hardware yet** - see "Known unknowns" below.
 
+## Status: builds and links cleanly (2026-08-05), not yet run on hardware
+
+The full pipeline - `fetch_libs.sh` -> `build.sh` -> `package.sh` - has been
+run for real: it cross-compiles, links against the actual on-device Anyka
+`.so` files with zero unresolved symbols, and produces a genuine
+`ELF 32-bit ARM EABI5 ... interpreter /lib/ld-uClibc.so.0` executable
+(confirmed via `readelf -A`/`-d`, matching `anyka_ipc`'s own ABI and
+dependency profile). Two real build issues were hit and fixed along the
+way (both now baked into `CMakeLists.txt`/`deploy/fetch_libs.sh`):
+
+- `-shared-libgcc` is required - some Anyka libraries (float/double math)
+  need a libgcc helper symbol (`__aeabi_ul2d`) visible as DSO-referenceable,
+  which the default static `libgcc.a` marks hidden.
+- `libm.so.0` doesn't exist on the real device either (same story as
+  pthread/rt/dl - math functions are bundled into `libuClibc-1.0.28.so`
+  directly), so it's now bundled into `third_party/extra_libs` alongside
+  the other three.
+
+What's *not* yet verified: whether it actually runs correctly on the
+camera. See "Known unknowns" below for the specific struct-layout risks.
+
 ## Building
 
 Requires the real `ricardojlrufino/arm-anykav200-crosstool` toolchain
@@ -76,13 +97,14 @@ pinned SmolRTSP commit (and its own `slice99`/`metalang99` dependencies).
 
 ### Why the extra `lib/pthread.so.0` etc. get bundled
 
-The camera's actual `libuClibc-1.0.28.so` bundles pthread/rt/dl directly
-(confirmed: `pthread_create`, `sem_init`, `timer_create`, `dlopen` are all
-exported straight from it) - there is no separate `libpthread.so.0` on the
-device. The cross-toolchain's own uClibc build splits them out as separate
-libraries instead, so our binary ends up with `NEEDED` entries for files
-that don't exist on the camera. `deploy/fetch_libs.sh` copies the
-toolchain's own copies of those three libraries alongside the binary, and
+The camera's actual `libuClibc-1.0.28.so` bundles pthread/rt/dl/math
+directly (confirmed: `pthread_create`, `sem_init`, `timer_create`,
+`dlopen`, `sin`, `cos`, `sqrt`, `pow` are all exported straight from it) -
+there is no separate `libpthread.so.0`/`librt.so.0`/`libdl.so.0`/`libm.so.0`
+on the device. The cross-toolchain's own uClibc build splits them out as
+separate libraries instead, so our binary ends up with `NEEDED` entries for
+files that don't exist on the camera. `deploy/fetch_libs.sh` copies the
+toolchain's own copies of those four libraries alongside the binary, and
 `run_rtsp_poc.sh` points `LD_LIBRARY_PATH` at them - a real device only has
 whatever's in `rootfs/`/`appfs/`/`conffs/`, nothing else preinstalled, so
 anything extra has to be carried in ourselves.

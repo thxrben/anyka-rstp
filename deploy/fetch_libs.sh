@@ -4,10 +4,11 @@
 # into third_party/anyka_libs, for linking anyka_rtsp_poc against the exact
 # same libraries that will be present on the actual device at runtime.
 #
-# Also copies the toolchain's own libpthread.so.0/librt.so.0/libdl.so.0 into
-# third_party/extra_libs - these do NOT exist on the real device (its uClibc
-# bundles pthread/rt/dl straight into libc.so.0), so they must be bundled
-# onto the SD card ourselves; see README.md "Why the extra libs" section.
+# Also copies the toolchain's own libpthread.so.0/librt.so.0/libdl.so.0/
+# libm.so.0 into third_party/extra_libs - none of these exist on the real
+# device (confirmed: its uClibc bundles pthread/rt/dl/math functions
+# straight into libc.so.0), so they must be bundled onto the SD card
+# ourselves; see README.md "Why the extra libs" section.
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -42,7 +43,7 @@ done
 echo "Copied $(ls "$POC_ROOT/third_party/anyka_libs" | wc -l) Anyka SDK libraries."
 
 if [ -d "$TOOLCHAIN_SYSROOT/lib" ]; then
-    for lib in libpthread.so.0 librt.so.0 libdl.so.0; do
+    for lib in libpthread.so.0 librt.so.0 libdl.so.0 libm.so.0; do
         cp -f "$TOOLCHAIN_SYSROOT/lib/$lib" "$POC_ROOT/third_party/extra_libs/" 2>/dev/null || \
             echo "WARNING: $lib not found in toolchain sysroot" >&2
     done
