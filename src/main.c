@@ -11,6 +11,7 @@
  *  - One client at a time, blocking accept loop.
  *  - Video only, H.264, TCP-interleaved transport only.
  */
+#include "anyka_audio.h"
 #include "anyka_capture.h"
 #include "rtsp_session.h"
 
@@ -84,6 +85,17 @@ int main(int argc, char **argv) {
     /* Non-fatal if it fails to start - the camera just stays in whatever
      * mode anyka_capture_init left it in (day, IR-cut in, IR LED off). */
     anyka_capture_start_auto_daynight();
+
+    /* Audio capture+encode pipeline test (2026-08-06) - independently
+     * verifies the ak_ai_ and ak_aenc_ SDK calls work on real hardware.
+     * Not yet wired into RTSP delivery as a second media track (see
+     * anyka_audio.h's scope note) - just proves the pipeline out via
+     * logging for now. Non-fatal if it fails (video keeps working). */
+    if (anyka_audio_init() == 0) {
+        anyka_audio_start_test_thread();
+    } else {
+        fprintf(stderr, "anyka-rtsp-poc: audio init failed, continuing video-only\n");
+    }
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {

@@ -54,6 +54,7 @@ set(ANYKA_SDK_LIBS
 add_executable(anyka_rtsp_poc
     src/main.c
     src/anyka_capture.c
+    src/anyka_audio.c
     src/rtsp_session.c
 )
 target_include_directories(anyka_rtsp_poc PRIVATE src)

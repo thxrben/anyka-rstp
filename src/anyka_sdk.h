@@ -419,6 +419,93 @@ int ak_venc_close(unsigned int handle_id);
 const char *ak_venc_get_version(void);
 
 /* ---------------------------------------------------------------------- *
+ * Audio input/encode (libplat_ai.so, libmpi_aenc.so) - reverse-engineered
+ * 2026-08-06 to the same standard as VI/VENC (real decompiled validation
+ * logic, not the looser reference-header pass noted in SDK_API_NOTES.md).
+ * ---------------------------------------------------------------------- */
+
+/* Params for ak_ai_open - byte-accurate, confirmed from
+ * check_ai_open_param's own decompile (libplat_ai.so 0x12dc0), which is
+ * called internally by ak_ai_open before touching hardware:
+ *   sample_rate: one of 8000/11025/12000/16000/22050/24000/32000/44100/48000
+ *   sample_bits: MUST be 16 (any other value rejected outright)
+ *   channels: 1 (mono) or 2 (stereo) - mono ONLY valid when dev_id==0
+ *             ("only adc support mono" - other devices reject mono)
+ *   dev_id: 0-3 (this SoC exposes up to 4 audio input devices/channels) */
+typedef struct {
+    uint32_t sample_rate;
+    uint32_t sample_bits;
+    uint32_t channels;
+    uint32_t dev_id;
+} AnykaAiParam;
+
+/* Params for ak_aenc_open - same 4-field shape as AnykaAiParam but the
+ * last field is a codec selector, not a device id. Confirmed from
+ * ak_aenc_open's own decompile (libmpi_aenc.so 0x12584) AND its internal
+ * codec dispatch table (FUN_00011ad4, called from ak_aenc_open): codec_type
+ * 2=MP3, 3=AMR (mono+8000Hz only - matches AMR narrowband exactly),
+ * 4=AAC, 0x11/0x12=G.711 (both accept 8000 or 16000 Hz - which of the two
+ * is A-law vs u-law is NOT yet determined from the decompile alone, both
+ * dispatch through the same _SD_G711_Encode_login(0) call with no visible
+ * differentiating argument at this call site - determine empirically on
+ * real hardware if it matters for interop). sample_bits must be 16 (same
+ * check as AnykaAiParam). Valid codec_type range is 1-22 in general, but
+ * only 2/3/4/0x11/0x12 have been traced to real codec backends - the rest
+ * exist in the validation range check but weren't chased further. */
+typedef struct {
+    uint32_t sample_rate;
+    uint32_t sample_bits;
+    uint32_t channels;
+    uint32_t codec_type;
+} AnykaAencParam;
+#define ANYKA_AENC_CODEC_MP3    2
+#define ANYKA_AENC_CODEC_AMR    3
+#define ANYKA_AENC_CODEC_AAC    4
+#define ANYKA_AENC_CODEC_G711_A 0x11 /* A-law vs u-law unconfirmed - see above */
+#define ANYKA_AENC_CODEC_G711_B 0x12
+
+/* Shared frame struct - used for ak_ai_get_frame's output AND both the
+ * input to ak_aenc_send_frame and the output of ak_aenc_get_stream (all
+ * three confirmed to fill/read this exact same 5-word shape via their own
+ * decompiles: data pointer, byte length, then a field pair that behaves
+ * like a 64-bit timestamp, then a trailing sequence/frame-type word).
+ * Caller must zero *frame (specifically the `data` field) before each
+ * call - ak_ai_get_frame explicitly rejects a non-NULL `data` field as
+ * "frame already has data" at entry, same defensive pattern as the video
+ * path's AnykaVencStream. */
+typedef struct {
+    void *data;
+    uint32_t len;
+    uint32_t ts_lo;
+    uint32_t ts_hi;
+    uint32_t seq;
+} AnykaAudioFrame;
+
+int ak_ai_open(AnykaAiParam *param, int *handle_id_out);
+int ak_ai_start_capture(unsigned int handle_id);
+int ak_ai_stop_capture(unsigned int handle_id);
+/* block_retry: 0 = try once and return immediately if no data ready; 1 =
+ * retry internally up to 32 times with a 10ms sleep between (~320ms max
+ * wait) - NOT a real millisecond timeout value despite the reference
+ * header's naming, confirmed from ak_ai_get_frame's own decompile
+ * (libplat_ai.so 0x147a0). */
+int ak_ai_get_frame(unsigned int handle_id, AnykaAudioFrame *frame_out, int block_retry);
+int ak_ai_release_frame(unsigned int handle_id, AnykaAudioFrame *frame);
+int ak_ai_close(unsigned int handle_id);
+
+int ak_aenc_open(AnykaAencParam *param, int *handle_id_out);
+
+/* block_flag same 0/1 meaning as ak_ai_get_frame's block_retry (confirmed
+ * both ak_aenc_send_frame and ak_aenc_get_stream reject block_flag > 1 -
+ * libmpi_aenc.so 0x130ac/0x13708). pcm_in for
+ * send_frame can be passed straight through from ak_ai_get_frame's output -
+ * same struct shape, no repacking needed. */
+int ak_aenc_send_frame(unsigned int handle_id, AnykaAudioFrame *pcm_in, unsigned int block_flag);
+int ak_aenc_get_stream(unsigned int handle_id, AnykaAudioFrame *stream_out, unsigned int block_flag);
+int ak_aenc_release_stream(unsigned int handle_id, AnykaAudioFrame *stream);
+int ak_aenc_close(unsigned int handle_id);
+
+/* ---------------------------------------------------------------------- *
  * DMA memory pool (libplat_mem.so) - VI/VENC buffers must come from here,
  * not malloc(), since ak_venc_encode_frame resolves the input pointer to a
  * physical address via ak_mem_dma_vaddr2paddr internally.
