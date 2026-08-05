@@ -86,10 +86,14 @@ static pthread_mutex_t g_sdk_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define GPIO_IRCUT_B 81
 #define GPIO_IR_LED 5
 
-/* Threshold VALUES from /etc/config/anyka_cfg.ini's [autoir] section:
- * day_min=1200 / night_max=800 (sit right in the observed lumi range - an
- * earlier, since-corrected version of this file used [v2_soft_ps]'s
- * thresholds instead, which were 3-4 orders of magnitude too large).
+/* Threshold VALUES: originally taken from /etc/config/anyka_cfg.ini's
+ * [autoir] section (day_min=1200/night_max=800), but retuned 2026-08-06
+ * (third pass) per explicit user request to LUMI_NIGHT_THRESHOLD=5000 -
+ * the ini's 1200 was triggering "night" too early/eagerly relative to what
+ * actually felt dark to the user in practice on this specific camera's
+ * placement/lighting. DAY_THRESHOLD kept proportionally below it (4000)
+ * for a real hysteresis gap, rather than crowding both thresholds right
+ * next to 5000.
  *
  * DIRECTION corrected 2026-08-06 (second pass): ak_vpss_get_cur_lumi's
  * value is INVERTED relative to normal "luminance" semantics - it goes UP
@@ -102,10 +106,10 @@ static pthread_mutex_t g_sdk_mutex = PTHREAD_MUTEX_INITIALIZER;
  * more likely reflects more exposure/gain being applied, not more light
  * hitting the sensor. The [autoir] names ("day_min"/"night_max") assume
  * normal brightness-like semantics and are misleading here once you
- * account for the inversion - kept as source-of-truth VALUES only, the
- * comparison direction below is what actually matters. */
-#define LUMI_NIGHT_THRESHOLD 1200 /* lumi ABOVE this -> dark -> night */
-#define LUMI_DAY_THRESHOLD   800  /* lumi BELOW this -> bright -> day */
+ * account for the inversion - the comparison direction below is what
+ * actually matters, not the ini field names. */
+#define LUMI_NIGHT_THRESHOLD 5000 /* lumi ABOVE this -> dark -> night */
+#define LUMI_DAY_THRESHOLD   4000 /* lumi BELOW this -> bright -> day */
 #define LUMI_POLL_MS 2000
 /* [autoir]'s lock_time=1800000 (30 minutes) is the real firmware's own
  * debounce, presumably tuned for a deployed product avoiding visible
