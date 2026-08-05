@@ -20,6 +20,14 @@ typedef struct {
 /* Returns 0 on success, -1 on failure (check stderr for the failing step). */
 int anyka_capture_init(const AnykaCaptureConfig *cfg);
 
+/* Starts a background thread that polls ISP luminance and switches between
+ * day (color, IR-cut filter in) and night (grayscale, IR-cut filter out,
+ * IR LEDs on) modes automatically, using real thresholds/debounce from
+ * /etc/config/anyka_cfg.ini. Must be called AFTER anyka_capture_init.
+ * Returns 0 on success, -1 if thread creation fails (non-fatal to call
+ * without - the camera just stays in whatever mode init left it in). */
+int anyka_capture_start_auto_daynight(void);
+
 /*
  * Blocks until the next encoded frame is available (or an error/interval
  * elapses). On success, *data/*size point at Annex-B H.264 bytes (may

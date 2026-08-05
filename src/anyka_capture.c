@@ -1,8 +1,12 @@
 #include "anyka_capture.h"
 #include "anyka_sdk.h"
 
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>   /* nanosleep, time */
+#include <sys/time.h> /* gettimeofday */
 
 /* dev_id 0 = the only sensor on this board; chn 0 = main/high-res channel
  * (see SDK_API_NOTES.md - chn addressing is 0-3 normal, 0x10/0x11 special). */
@@ -58,6 +62,224 @@ static AnykaVencStream g_cur_stream;
 static int g_have_stream = 0;
 static int g_frame_width = 0;
 static int g_frame_height = 0;
+
+/* Day/night automation, take two (2026-08-06) - see anyka_sdk.h for the
+ * corrected, readelf-verified SDK call signatures. Two real bugs sank the
+ * first attempt: a 184-byte stack buffer overflow in the AWB-stat
+ * snapshot, and a call bound to the wrong function entirely
+ * (ak_vpss_set_wb_type instead of the real ak_vi_switch_mode). Both are
+ * fixed here, and this round adds an explicit mutex around every VI/VENC
+ * SDK call reachable from more than one thread - the SDK's own per-handle
+ * mutexes (confirmed via decompile) do NOT cover cross-function
+ * consistency (e.g. ak_venc_encode_frame and ak_venc_set_attr lock
+ * DIFFERENT offsets within the same handle struct), so nothing stops them
+ * racing against each other except our own external serialization. */
+static pthread_mutex_t g_sdk_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* GPIO IDs confirmed against this exact device: 42/81 (IR-cut relay A/B)
+ * come directly from /etc/config/anyka_cfg.ini's [autoir]
+ * ircut_a_gpio_id/ircut_b_gpio_id (not guessed). 5 (IR LED) was found
+ * empirically on real hardware (2026-08-05) since neither the vendor's
+ * /sys/user-gpio/ir_led sysfs path nor the devicetree leds/ircut nodes
+ * exist/have data on this board - see the git history for how. */
+#define GPIO_IRCUT_A 42
+#define GPIO_IRCUT_B 81
+#define GPIO_IR_LED 5
+
+/* Real thresholds from /etc/config/anyka_cfg.ini's [autoir] section:
+ * day_min=1200 / night_max=800. CORRECTED 2026-08-06 - this file previously
+ * used [v2_soft_ps]'s day_to_night_lum=9000000/night_to_day_lum=4300000,
+ * reasoning (wrongly) that those were "the same scale" ak_vpss_get_cur_lumi
+ * actually returns. That was a plain analysis error, caught on real
+ * hardware: observed lumi readings in the log ranged ~300-16000 (bright
+ * room: 16384; indoor lighting: 300-450) - nowhere near 4-9 million, off
+ * by 3-4 orders of magnitude, not "the same scale" at all. With thresholds
+ * that large the system could never conclude "day" no matter how bright
+ * the actual scene was (confirmed: got stuck on NIGHT even after the user
+ * turned their lights on). [autoir]'s day_min/night_max (1200/800) sit
+ * right in the observed value range instead - used now. */
+#define LUMI_DAY_TO_NIGHT 1200 /* [autoir] day_min - lumi above this is day */
+#define LUMI_NIGHT_TO_DAY 800  /* [autoir] night_max - lumi below this is night */
+#define LUMI_POLL_MS 2000
+/* [autoir]'s lock_time=1800000 (30 minutes, milliseconds) - the real
+ * firmware's own minimum-interval-between-switches debounce. */
+#define MIN_SWITCH_INTERVAL_S (1800000 / 1000)
+
+static int g_is_night = -1; /* -1 = uninitialized, 0 = day, 1 = night */
+static time_t g_last_switch = 0;
+static int g_daynight_active = 0;
+
+/* Pulses the IR-cut dual-coil latching relay. state=0 -> day (filter in,
+ * blocks IR), state=1 -> night (filter out, passes IR). Matches the stock
+ * firmware's ircut_switch_gpio sequence exactly (decompiled from anyka_ipc
+ * addr 0002f814): both LOW, 200ms, A=state, 200ms, B=complement, 200ms,
+ * both LOW again. GPIOs must already be exported/configured (see
+ * anyka_capture_init) before this is called. */
+static void ircut_switch(int state) {
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "echo 0 > /sys/class/gpio/gpio%d/value", GPIO_IRCUT_A); system(cmd);
+    snprintf(cmd, sizeof(cmd), "echo 0 > /sys/class/gpio/gpio%d/value", GPIO_IRCUT_B); system(cmd);
+    { struct timespec ts = { 0, 200000000L }; nanosleep(&ts, NULL); }
+    snprintf(cmd, sizeof(cmd), "echo %d > /sys/class/gpio/gpio%d/value", state, GPIO_IRCUT_A); system(cmd);
+    { struct timespec ts = { 0, 200000000L }; nanosleep(&ts, NULL); }
+    snprintf(cmd, sizeof(cmd), "echo %d > /sys/class/gpio/gpio%d/value", 1 - state, GPIO_IRCUT_B); system(cmd);
+    { struct timespec ts = { 0, 200000000L }; nanosleep(&ts, NULL); }
+    snprintf(cmd, sizeof(cmd), "echo 0 > /sys/class/gpio/gpio%d/value", GPIO_IRCUT_A); system(cmd);
+    snprintf(cmd, sizeof(cmd), "echo 0 > /sys/class/gpio/gpio%d/value", GPIO_IRCUT_B); system(cmd);
+}
+
+/* IR LED illuminator, gpio5 (empirically confirmed - see above). on=1
+ * lights it for night vision, on=0 turns it off. DO NOT extend this
+ * pattern to gpio65 - confirmed on real hardware to crash the whole
+ * camera when written to (2026-08-05), purpose unknown. */
+static void ir_led_set(int on) {
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "echo %d > /sys/class/gpio/gpio%d/value", on ? 1 : 0, GPIO_IR_LED);
+    system(cmd);
+}
+
+/* Toggles the encoder's chroma_mode live via get_attr -> modify -> set_attr,
+ * without closing/reopening the encoder (confirmed safe from
+ * ak_venc_set_attr's own decompile: it only rejects DYNAMIC changes to
+ * enc_out_type/width-height/profile, not chroma_mode - and ak_venc_get_attr
+ * round-trips chroma_mode correctly, confirmed field-by-field against its
+ * own decompile). Must be called with g_sdk_mutex already held. */
+static void set_encoder_chroma_mode_locked(int color) {
+    if (g_venc_handle < 0) {
+        return;
+    }
+    AnykaEncodeParam attr;
+    memset(&attr, 0, sizeof(attr));
+    if (ak_venc_get_attr((unsigned int)g_venc_handle, &attr) != 0) {
+        fprintf(stderr, "anyka_capture: ak_venc_get_attr failed (chroma switch)\n");
+        return;
+    }
+    attr.chroma_mode = (uint32_t)(color ? 1 : 0);
+    if (ak_venc_set_attr((unsigned int)g_venc_handle, &attr) != 0) {
+        fprintf(stderr, "anyka_capture: ak_venc_set_attr failed (chroma switch)\n");
+    }
+}
+
+/* Snapshots the current (daytime, presumably auto-converged) AWB gains and
+ * pins them as fixed manual gains - matches anyka_ipc's set_video_day_night
+ * night-mode branch exactly. Auto AWB doesn't work meaningfully under
+ * monochrome/IR illumination, so the real firmware freezes the last known-
+ * good daylight gains rather than letting it drift. Must be called with
+ * g_sdk_mutex already held, BEFORE ak_vi_switch_mode(..., NIGHT). */
+static void freeze_night_wb_locked(void) {
+    uint8_t awb_stat[ANYKA_AWB_STAT_INFO_SIZE];
+    memset(awb_stat, 0, sizeof(awb_stat));
+    if (ak_vpss_get_awb_stat_info(ANYKA_VI_DEV, awb_stat) != 0) {
+        fprintf(stderr, "anyka_capture: ak_vpss_get_awb_stat_info failed\n");
+        return;
+    }
+    AnykaMwbAttr mwb;
+    memcpy(&mwb, awb_stat, sizeof(mwb));
+    if (ak_vpss_set_mwb_attr(ANYKA_VI_DEV, &mwb) != 0) {
+        fprintf(stderr, "anyka_capture: ak_vpss_set_mwb_attr failed\n");
+    }
+}
+
+static void set_night_mode(void) {
+    fprintf(stderr, "anyka_capture: switching to NIGHT mode\n");
+    pthread_mutex_lock(&g_sdk_mutex);
+    freeze_night_wb_locked();
+    if (ak_vi_switch_mode(ANYKA_VI_DEV, ANYKA_ISP_MODE_NIGHT) != 0) {
+        fprintf(stderr, "anyka_capture: ak_vi_switch_mode(NIGHT) failed\n");
+    }
+    set_encoder_chroma_mode_locked(0);
+    pthread_mutex_unlock(&g_sdk_mutex);
+
+    ircut_switch(1);
+    ir_led_set(1);
+
+    g_is_night = 1;
+    g_last_switch = time(NULL);
+}
+
+static void set_day_mode(void) {
+    fprintf(stderr, "anyka_capture: switching to DAY mode\n");
+
+    ir_led_set(0);
+    ircut_switch(0);
+
+    pthread_mutex_lock(&g_sdk_mutex);
+    if (ak_vi_switch_mode(ANYKA_VI_DEV, ANYKA_ISP_MODE_DAY) != 0) {
+        fprintf(stderr, "anyka_capture: ak_vi_switch_mode(DAY) failed\n");
+    }
+    set_encoder_chroma_mode_locked(1);
+    pthread_mutex_unlock(&g_sdk_mutex);
+
+    g_is_night = 0;
+    g_last_switch = time(NULL);
+}
+
+static void *daynight_thread(void *arg) {
+    (void)arg;
+    fprintf(stderr, "anyka_capture: day/night monitor started\n");
+    int status_counter = 0;
+    while (g_daynight_active) {
+        int lumi = -1;
+        pthread_mutex_lock(&g_sdk_mutex);
+        int lumi_ret = ak_vpss_get_cur_lumi(ANYKA_VI_DEV, &lumi);
+        pthread_mutex_unlock(&g_sdk_mutex);
+
+        if (lumi_ret == 0 && lumi >= 0) {
+            int should_be_night;
+            if (lumi >= LUMI_NIGHT_TO_DAY && lumi <= LUMI_DAY_TO_NIGHT) {
+                /* Hysteresis zone: stay in whatever mode we're already in. */
+                should_be_night = (g_is_night == 1);
+            } else {
+                should_be_night = (lumi < LUMI_NIGHT_TO_DAY);
+            }
+
+            if (g_is_night == -1) {
+                fprintf(stderr, "  [ir] lumi=%d -> initial sync: %s\n",
+                        lumi, should_be_night ? "NIGHT" : "DAY");
+                if (should_be_night) set_night_mode(); else set_day_mode();
+            } else if (should_be_night != (g_is_night == 1)) {
+                time_t now = time(NULL);
+                int since_last = (int)(now - g_last_switch);
+                if (since_last >= MIN_SWITCH_INTERVAL_S) {
+                    if (should_be_night) set_night_mode(); else set_day_mode();
+                } else {
+                    fprintf(stderr, "  [ir] lumi=%d -> want %s but debounced (%ds < %ds)\n",
+                            lumi, should_be_night ? "NIGHT" : "DAY",
+                            since_last, MIN_SWITCH_INTERVAL_S);
+                }
+            }
+
+            status_counter++;
+            if (status_counter % 3 == 0) {
+                fprintf(stderr, "  [ir] lumi=%d  mode=%s  ircut=%s  irled=%s\n",
+                        lumi, (g_is_night == 1) ? "NIGHT" : "DAY",
+                        (g_is_night == 1) ? "out" : "in",
+                        (g_is_night == 1) ? "on" : "off");
+            }
+        }
+
+        for (int i = 0; i < LUMI_POLL_MS / 100 && g_daynight_active; i++) {
+            struct timespec ts = { 0, 100000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    return NULL;
+}
+
+int anyka_capture_start_auto_daynight(void) {
+    if (g_daynight_active) {
+        return 0;
+    }
+    g_daynight_active = 1;
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, daynight_thread, NULL) != 0) {
+        fprintf(stderr, "anyka_capture: failed to create day/night thread\n");
+        g_daynight_active = 0;
+        return -1;
+    }
+    pthread_detach(tid);
+    return 0;
+}
 
 int anyka_capture_init(const AnykaCaptureConfig *cfg) {
     memset(&g_cur_vi_frame, 0, sizeof(g_cur_vi_frame));
@@ -175,6 +397,51 @@ int anyka_capture_init(const AnykaCaptureConfig *cfg) {
         goto fail;
     }
 
+    /* Initialize IR-cut + IR LED GPIOs: export, direction=out, drive=3,
+     * pullup, pull_enable=1, slew_rate=fast. Matches the stock firmware's
+     * ircut_gpio_init() (anyka_ipc FUN_0002faf4) called from start_ipc_app
+     * right before ircut_switch_gpio. Without this the GPIOs may not have
+     * the right electrical drive strength to flip the latching relay.
+     * GPIO_IR_LED only needs export+direction (no relay-drive tuning - it's
+     * a plain LED enable line, not a latching coil). */
+    {
+        char cmd[128];
+        int gpios[] = { GPIO_IRCUT_A, GPIO_IRCUT_B };
+        for (size_t i = 0; i < sizeof(gpios) / sizeof(gpios[0]); i++) {
+            int g = gpios[i];
+            snprintf(cmd, sizeof(cmd), "[ -e /sys/class/gpio/gpio%d/value ] || echo %d > /sys/class/gpio/export", g, g);
+            system(cmd);
+            snprintf(cmd, sizeof(cmd), "echo out > /sys/class/gpio/gpio%d/direction", g); system(cmd);
+            snprintf(cmd, sizeof(cmd), "echo 3 > /sys/class/gpio/gpio%d/drive", g); system(cmd);
+            snprintf(cmd, sizeof(cmd), "echo pullup > /sys/class/gpio/gpio%d/pull_polarity", g); system(cmd);
+            snprintf(cmd, sizeof(cmd), "echo 1 > /sys/class/gpio/gpio%d/pull_enable", g); system(cmd);
+            snprintf(cmd, sizeof(cmd), "echo fast > /sys/class/gpio/gpio%d/slew_rate", g); system(cmd);
+        }
+        snprintf(cmd, sizeof(cmd), "[ -e /sys/class/gpio/gpio%d/value ] || echo %d > /sys/class/gpio/export", GPIO_IR_LED, GPIO_IR_LED);
+        system(cmd);
+        snprintf(cmd, sizeof(cmd), "echo out > /sys/class/gpio/gpio%d/direction", GPIO_IR_LED); system(cmd);
+    }
+
+    /* Force a known starting state: day position + IR LED off. Needed
+     * regardless of whatever a previous run/crash left the GPIOs in (board
+     * state persists across our own process restarts - see git history for
+     * the purple-tint incident this caused before this explicit reset
+     * existed). anyka_capture_start_auto_daynight (called separately, after
+     * init) will correct this quickly via a real luminance reading if it's
+     * actually dark - this is just a safe, deterministic default. */
+    ircut_switch(0);
+    ir_led_set(0);
+
+    /* Bump encoder bitrate to reduce compression artifacts during motion.
+     * Motion blur from rolling shutter is inherent at 15fps, but a low
+     * bitrate makes it look worse by blurring edges further in the encoder's
+     * rate control. The stock config uses 700kbps for 1080p but our test
+     * showed the stock firmware produces much better motion rendering —
+     * possibly because the stock firmware's encoder params differ beyond
+     * just bitrate (e.g. profile, QP range, smart mode). We match the
+     * stock config's QP range and use a generous bitrate ceiling to let
+     * the VBR/CBR rate control allocate more bits to high-motion frames. */
+
     /* Field layout/units verified against venc_check_and_format_param's
      * decompile (see AnykaEncodeParam in anyka_sdk.h) - in particular
      * bitrate is KBPS here, not bps like cfg->bitrate_bps. */
@@ -188,13 +455,13 @@ int anyka_capture_init(const AnykaCaptureConfig *cfg) {
     enc.goplen = (uint16_t)(cfg->fps * 2);
     enc.bitrate_kbps = bitrate_kbps;
     enc.bitrate_max_kbps = (uint16_t)(bitrate_kbps * 2);
-    enc.profile = ANYKA_PROFILE_BASE;
-    enc.br_mode = ANYKA_BR_MODE_CBR;
-    enc.initqp = 30;
+    enc.profile = ANYKA_PROFILE_MAIN;
+    enc.br_mode = ANYKA_BR_MODE_VBR;
+    enc.initqp = 35;
     enc.minqp = 20;
-    enc.maxqp = 45;
+    enc.maxqp = 49;
     enc.jpeg_qlevel = 0;
-    enc.chroma_mode = 0;
+    enc.chroma_mode = 1; /* 0 = monochrome/gray, 1 = color (NV12-order), 2 = color (NV21-order? — unverified, same orange/red as 1 when AWB was off) */
     enc.enc_out_type = ANYKA_H264_ENC_TYPE;
     enc.enc_level = 40; /* unverified exact meaning, valid range is [10,50] */
     enc.smart_mode = 0; /* "smart" encoding features left off entirely */
@@ -223,9 +490,19 @@ int anyka_capture_get_frame(uint8_t **data, size_t *size, int *is_keyframe) {
         return -1;
     }
 
+    /* Serialized against the day/night thread's ak_vi_switch_mode/
+     * ak_venc_set_attr calls (see g_sdk_mutex's comment above) - the SDK's
+     * own per-handle mutexes don't cover cross-function consistency, so
+     * this is the only thing preventing those from racing against capture.
+     * ak_vi_get_frame can block for real seconds internally (confirmed
+     * earlier in this project); holding the mutex for that isn't a
+     * problem since day/night switches are rare, not per-frame. */
+    pthread_mutex_lock(&g_sdk_mutex);
+
     memset(&g_cur_vi_frame, 0, sizeof(g_cur_vi_frame));
     int ret = ak_vi_get_frame(ANYKA_VI_CHN, &g_cur_vi_frame);
     if (ret != 0) {
+        pthread_mutex_unlock(&g_sdk_mutex);
         /* Non-fatal: the VI rollback/advance detection (see
          * SDK_API_NOTES.md) silently drops occasional frames - treat as
          * "try again", not an error, unless it happens continuously. Logged
@@ -300,22 +577,29 @@ int anyka_capture_get_frame(uint8_t **data, size_t *size, int *is_keyframe) {
         }
         ak_vi_release_frame(ANYKA_VI_CHN, &g_cur_vi_frame);
         g_have_vi_frame = 0;
+        pthread_mutex_unlock(&g_sdk_mutex);
         return 1;
     }
     g_have_stream = 1;
+    pthread_mutex_unlock(&g_sdk_mutex);
 
-    /* Was a one-shot ("first encoded frame produced") static, which only
-     * ever fires once across the WHOLE PROCESS lifetime, not once per
-     * connection - completely blind to whether frame 2+ are being produced
-     * on a later connection within the same run. Rate-limited per-frame
-     * counter instead, so a stuck-after-frame-1 connection is actually
-     * visible in the log (2026-08-05, added after a report of only one
-     * frame reaching the client even with the smolrtsp write fix in) . */
-    static int frame_count = 0;
-    frame_count++;
-    if (frame_count <= 10 || frame_count % 50 == 0) {
-        fprintf(stderr, "anyka_capture: encoded frame #%d produced, size=%u, keyframe=%d\n",
-                frame_count, g_cur_stream.size, g_cur_stream.frame_type);
+    /* FPS counter: print a one-line status every ~60 frames (~4s at 15fps). */
+    {
+        static int frame_count = 0;
+        static struct timeval t0 = {0, 0};
+        frame_count++;
+        if (frame_count == 1) {
+            gettimeofday(&t0, NULL);
+        } else if (frame_count % 60 == 0) {
+            struct timeval t1;
+            gettimeofday(&t1, NULL);
+            double elapsed = (double)(t1.tv_sec - t0.tv_sec)
+                           + (double)(t1.tv_usec - t0.tv_usec) / 1e6;
+            double fps = 60.0 / elapsed;
+            fprintf(stderr, "  [enc] fps=%.1f  size=%u  key=%d  frames=%d\n",
+                    fps, g_cur_stream.size, g_cur_stream.frame_type, frame_count);
+            t0 = t1;
+        }
     }
 
     *data = (uint8_t *)g_cur_stream.data;
@@ -330,6 +614,7 @@ int anyka_capture_get_frame(uint8_t **data, size_t *size, int *is_keyframe) {
 }
 
 void anyka_capture_release_frame(void) {
+    pthread_mutex_lock(&g_sdk_mutex);
     if (g_have_stream) {
         ak_venc_release_stream((unsigned int)g_venc_handle, &g_cur_stream);
         g_have_stream = 0;
@@ -338,6 +623,7 @@ void anyka_capture_release_frame(void) {
         ak_vi_release_frame(ANYKA_VI_CHN, &g_cur_vi_frame);
         g_have_vi_frame = 0;
     }
+    pthread_mutex_unlock(&g_sdk_mutex);
 }
 
 void anyka_capture_request_idr(void) {

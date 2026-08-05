@@ -22,6 +22,21 @@ rm -rf "$POC_ROOT/dist"
 mkdir -p "$POC_ROOT/dist"
 cp "$POC_ROOT/build/anyka_rtsp_poc" "$POC_ROOT/dist/"
 
+# Strip the cross-toolchain's incompatible libpthread.so.0/librt.so.0/
+# libdl.so.0/libm.so.0 DT_NEEDED entries — see deploy/build.sh's patchelf
+# section for the full explanation (these .so's come from uClibc 0.9.33.2,
+# the camera runs uClibc 1.0.28, and the camera's libc.so.0 exports every
+# one of these symbols directly).
+if command -v patchelf >/dev/null 2>&1; then
+    for lib in libpthread.so.0 librt.so.0 libdl.so.0 libm.so.0; do
+        patchelf --remove-needed "$lib" "$POC_ROOT/dist/anyka_rtsp_poc" 2>/dev/null || true
+    done
+else
+    echo "WARNING: patchelf not found — binary still NEEDs the toolchain's" >&2
+    echo "libpthread.so.0/librt.so.0/libdl.so.0/libm.so.0 which are NOT" >&2
+    echo "compatible with the camera's uClibc 1.0.28." >&2
+fi
+
 cat > "$POC_ROOT/dist/run_rtsp_poc.sh" << 'EOF'
 #!/bin/sh
 # Launches anyka_rtsp_poc. Meant to be copied onto the camera's SD card

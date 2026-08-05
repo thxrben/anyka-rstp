@@ -23,6 +23,97 @@ extern "C" {
 #endif
 
 /* ---------------------------------------------------------------------- *
+ * Video Processing Subsystem / ISP (libplat_vpss.so)                     *
+ * ---------------------------------------------------------------------- *
+ * History (2026-08-05/06): an earlier day/night automation attempt crashed
+ * real hardware from two compounding bugs in a previous session's ad-hoc
+ * declarations here: (1) it declared ak_vpss_get_awb_stat_info's output as
+ * a 12-byte struct when the real function writes up to 196 bytes - a stack
+ * buffer overflow smashing 184 bytes past the local variable, the most
+ * likely direct cause of the crash; (2) it assumed a day/night mode switch
+ * happens via ak_vpss_set_wb_type, based on an UNVERIFIED guess (matching
+ * anyka_ipc's `thunk_FUN_003e34a0` call in set_video_day_night by
+ * proximity/context alone, never checking what it actually resolves to).
+ * That guess was wrong: cross-checked this round via `readelf -r` against
+ * the real ELF relocation table (ground truth - Ghidra's own static
+ * analysis of this GOT-indirect PLT-style thunk pattern doesn't reliably
+ * resolve real targets, evidenced repeatedly across this project) -
+ * `thunk_FUN_003e34a0`'s GOT slot (offset 0x33e524) is an
+ * R_ARM_JUMP_SLOT relocation to `ak_vi_switch_mode`, not
+ * `ak_vpss_set_wb_type`. The OTHER two calls in that same function
+ * (`ak_vpss_get_awb_stat_info` at GOT offset 0x33e6c0,
+ * `ak_vpss_set_mwb_attr` at 0x33e318) were cross-checked the same way and
+ * DID match the earlier guess - so only the struct-size bug and the
+ * wb_type/switch_mode mixup were wrong, not everything. All declarations
+ * below are re-added with this corrected, `readelf`-verified understanding. */
+
+/* dev_id 0-based. mode: 0=day (color, auto AWB), 1=night (IR) - loads an
+ * entirely different ISP tuning config file per mode. Confirmed via
+ * `isp_switch`'s decompile (libplat_vpss.so 0x160c8, the function
+ * ak_vi_switch_mode delegates to after a dev_id range check): it allocates
+ * a 200KB buffer and calls `isp_cfg_file_load`/`isp_switch_mode`, using a
+ * mode-name string table at 0x35088 that decodes (32 bytes/entry) to
+ * exactly "day", "night", "usr_define_1", "usr_define_2", "usr_define_3" -
+ * confirming the 0/1 meaning directly rather than inferring it. Per
+ * `isp_cfg_file_load`'s own decompile, this reads the SAME single sensor
+ * .conf file this POC already loads via ak_vi_load_sensor_cfg (path cached
+ * in a global buffer at dev_id*0x100+0x3fbd8) and locates a mode-specific
+ * section within it via `validate_and_find_isp_mode` - i.e. there's no
+ * separate "day.conf"/"night.conf" file to worry about missing; it's
+ * embedded sections of the one file this POC's init already proved works.
+ * Internally reconfigures AWB/exposure/gamma for the mode - no separate
+ * white-balance call is needed alongside this one. */
+int ak_vi_switch_mode(unsigned int dev_id, int mode);
+#define ANYKA_ISP_MODE_DAY   0
+#define ANYKA_ISP_MODE_NIGHT 1
+
+/* Manual white-balance gain/offset struct, passed BY POINTER to
+ * ak_vpss_set_mwb_attr. Reverse-engineered from anyka_ipc's
+ * set_video_day_night (0x35b80): on the night-mode branch, it reads
+ * exactly these 6 uint16 fields out of the front of
+ * ak_vpss_get_awb_stat_info's output, copies them into a local variable of
+ * this exact 12-byte shape, and passes ITS address to
+ * ak_vpss_set_mwb_attr - i.e. "freeze whatever the daytime auto-AWB gains
+ * were, right before switching to night mode" (auto AWB doesn't work
+ * meaningfully under monochrome/IR illumination, so the real firmware
+ * pins the last known-good daylight gains instead of letting it drift). */
+typedef struct {
+    uint16_t r_gain;
+    uint16_t g_gain;
+    uint16_t b_gain;
+    int16_t r_offset;
+    int16_t g_offset;
+    int16_t b_offset;
+} AnykaMwbAttr;
+
+/* dev_id 0-based, mwb points to a 12-byte AnykaMwbAttr (see above). */
+int ak_vpss_set_mwb_attr(int dev_id, AnykaMwbAttr *mwb);
+
+/* awb_stat_out must point to a buffer of AT LEAST 196 bytes
+ * (ANYKA_AWB_STAT_INFO_SIZE) - confirmed from ak_vpss_get_awb_stat_info's
+ * own decompile (libplat_vpss.so 0x17480): `memcpy(param_2, local, 0xc4)`
+ * from a 200-byte local stack buffer, i.e. 0xc4=196 bytes really get
+ * written. A previous session declared only a 12-byte output struct here -
+ * a stack buffer overflow smashing 184 bytes past the local variable,
+ * almost certainly the direct cause of a real hardware segfault (see
+ * anyka_capture.c's git history). Only the first 6 uint16 fields (which
+ * line up byte-for-byte with AnykaMwbAttr above) are understood/used by
+ * this project; the rest of the 196 bytes are unidentified AWB
+ * statistics - always allocate the full size even though only the front
+ * is read. */
+#define ANYKA_AWB_STAT_INFO_SIZE 196
+int ak_vpss_get_awb_stat_info(int dev_id, void *awb_stat_out);
+
+/* Get the ISP's current luminance estimate. dev_id = 0 for the main
+ * sensor. Returns 0 on success with value in *lumi_out. Its whole call
+ * chain (isp_get_cur_lum_factor -> get_aestat -> AK_ISP_get_ae_run_info ->
+ * isp_sdk_ioctl) was fully decompiled and confirmed defensively coded
+ * against any uninitialized ISP state (returns error codes, never
+ * crashes) - safe to call at any time, including before the ISP has
+ * fully warmed up. */
+int ak_vpss_get_cur_lumi(int dev_id, int *lumi_out);
+
+/* ---------------------------------------------------------------------- *
  * Video Input (libplat_vi.so, confirmed version string "libplat_vi V3.0.02")
  * ---------------------------------------------------------------------- */
 
@@ -151,7 +242,9 @@ int ak_vi_get_chn_attr(unsigned int chn, void *attr_out);
 int ak_vi_get_frame(int chn, AnykaViFrame *frame_out);
 int ak_vi_release_frame(int chn, AnykaViFrame *frame);
 int ak_vi_close(unsigned int dev_id);
-int ak_vi_switch_mode(void *handle, int mode);
+/* ak_vi_switch_mode is declared above, in the ISP/VPSS section - its real
+ * 1st arg is a plain dev_id, not a handle pointer as originally guessed
+ * here; see that declaration for the full day/night writeup. */
 
 /* Output of ak_vi_get_sensor_resolution - just delegates straight to
  * vi_dev_get_sensor_crop(dev_id, &out->width, &out->height) per its

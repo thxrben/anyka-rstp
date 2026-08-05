@@ -29,7 +29,7 @@
 #define DEFAULT_WIDTH 1280
 #define DEFAULT_HEIGHT 720
 #define DEFAULT_FPS 15
-#define DEFAULT_BITRATE 1024000
+#define DEFAULT_BITRATE 10000000
 
 static volatile sig_atomic_t g_shutdown = 0;
 
@@ -80,6 +80,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "anyka-rtsp-poc: capture init failed, aborting\n");
         return 1;
     }
+
+    /* Non-fatal if it fails to start - the camera just stays in whatever
+     * mode anyka_capture_init left it in (day, IR-cut in, IR LED off). */
+    anyka_capture_start_auto_daynight();
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
