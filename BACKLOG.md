@@ -49,12 +49,21 @@ since the user was away and unable to answer in real time.
   itself is a substantial undertaking not attempted this session.
 
 - **PTZ motor control - live actuation.** Explicitly NOT done this
-  session, by design - see the "PTZ research" section below. Decompiled
-  and documented the motor control mechanism (`/dev/motor0`/`/dev/motor1`
-  ioctls) but did not issue any live motor-move commands, since the servos
-  have no safety stops and no one was available to intervene if something
-  went wrong. Safe to revisit next session WITH the user present and able
-  to physically watch the camera while testing movement.
+  session, by design. Fully decompiled and documented the motor control
+  mechanism in `anyka_ipc` (see `SDK_API_NOTES.md`'s PTZ section, updated
+  2026-08-06) but did not issue any live motor-move commands: full ioctl
+  set confirmed (`0x40046d00`=init, `0x40046d40`=move, `0x40046d42`=stop,
+  `0x40046d43`=read status/position on `/dev/motor0`/`/dev/motor1`), but
+  **all movement is gated behind a `_calibrated` flag that this
+  investigation did not trace the origin of** - `platform_ptz_pan_to`
+  (renamed from `FUN_000239d8`) refuses to move at all if it's unset. No
+  explicit software-side degree/step range clamp was found in the actual
+  move-issuing code (`platform_ptz_issue_move`, renamed from
+  `FUN_00022558`) - if range limiting exists beyond the one-time init
+  values, it must live in the kernel driver, unconfirmed. Given the
+  servos have no physical safety stops and no one was available to watch
+  the camera while testing, live actuation was ruled out for this
+  session entirely. Safe to revisit next session WITH the user present.
 
 - **Multi-client RTSP support.** User mentioned this as a nice-to-have
   mid-session ("you can also add multi-client support for the server,
