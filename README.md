@@ -31,37 +31,61 @@ keeps surfacing).
   keeps working normally through the existing setup, and the hardware
   watchdog keeps getting fed by `anyka_ipc`'s own `wdt_thread` - this POC
   does not feed `/dev/watchdog` itself. Replacing `anyka_ipc` entirely would
-  need that added, plus ONVIF, plus audio, plus PTZ/IR wiring - all traced
-  and documented in `../SDK_API_NOTES.md`, but not implemented here yet.
-- **One client at a time**, blocking accept loop.
-- **Video only** - no audio track, no 2-way talk (the API for that is
-  traced in `../SDK_API_NOTES.md` under Audio, not wired up here).
+  need that added, plus a full ONVIF service implementation, plus 2-way
+  audio playback, plus PTZ - all traced in `../SDK_API_NOTES.md`, none
+  implemented here yet (see `BACKLOG.md`).
+- **One client at a time**, blocking accept loop (multi-client support is
+  on the backlog, not yet implemented).
+- **Video + one-way audio capture, no delivery/playback yet.** Audio
+  capture+encode (G.711) is implemented and confirmed working on real
+  hardware (`src/anyka_audio.c`), but not yet wired into the RTSP stream
+  as a second media track, and there's no playback/talk-back path. See
+  `BACKLOG.md`.
 - **TCP interleaved transport only** - no UDP/RTP-over-UDP support.
 - **No ONVIF** - SmolRTSP is RTSP-only. Point a plain RTSP client
   (`ffplay`, VLC, `ffprobe`) at `rtsp://<camera-ip>:8554/video`, don't
   expect NVR auto-discovery to find it.
-- **Real-hardware testing in progress (2026-08-05)** - see "Known unknowns" below.
+- **No PTZ.** Motor control is fully understood at the ioctl level (see
+  `../SDK_API_NOTES.md`'s PTZ section) but deliberately not wired up here -
+  these servos have no physical safety stops, so live actuation needs a
+  human present watching the camera, not something to automate blind.
 
-## Status: builds and links cleanly, real-hardware testing in progress (2026-08-05)
+## Status (2026-08-06): confirmed working end to end on real hardware
 
-The full pipeline - `fetch_libs.sh` -> `build.sh` -> `package.sh` - has been
-run for real: it cross-compiles, links against the actual on-device Anyka
-`.so` files with zero unresolved symbols, and produces a genuine
-`ELF 32-bit ARM EABI5 ... interpreter /lib/ld-uClibc.so.0` executable
-(confirmed via `readelf -A`/`-d`, matching `anyka_ipc`'s own ABI and
-dependency profile). Two real build issues were hit and fixed along the
-way (both now baked into `CMakeLists.txt`/`deploy/fetch_libs.sh`):
+Continuous color H.264 video streaming to VLC/ffplay, automatic day/night
+switching (IR-cut filter relay + IR LED + live grayscale/color toggle,
+driven by real ISP luminance readings), and a standalone audio
+capture+encode pipeline are all **confirmed working on the real camera**,
+not just "builds cleanly." Full round-by-round debugging history (14+
+hardware iterations for video/day-night, plus the audio implementation)
+lives in the project's memory system (`rtsp-poc-vi-dev-attr-crash-fix.md`)
+and `../PROJECT_STATE.md` - short version of the biggest fixes:
 
-- `-shared-libgcc` is required - some Anyka libraries (float/double math)
-  need a libgcc helper symbol (`__aeabi_ul2d`) visible as DSO-referenceable,
-  which the default static `libgcc.a` marks hidden.
-- `libm.so.0` doesn't exist on the real device either (same story as
-  pthread/rt/dl - math functions are bundled into `libuClibc-1.0.28.so`
-  directly), so it's now bundled into `third_party/extra_libs` alongside
-  the other three.
+- `AnykaViFrame`'s struct layout was wrong from the first hardware attempt
+  (assumed 56 bytes, real is 36) - the field read as the frame data
+  pointer was actually a raw timestamp. Real frame vaddr is `token` at
+  offset `+0x00`.
+- `ak_venc_encode_frame`'s 4th argument is the UV/chroma plane pointer
+  (not a flag) and must be a plain virtual address, not physical -
+  confirmed via `gdb` disassembly of a crashing instruction that directly
+  dereferenced it.
+- RTP timestamps must be real elapsed time, not a literal `0` (which froze
+  playback on the client after the first frame).
+- Day/night mode switch is `ak_vi_switch_mode(dev_id, 0|1)` - loads an
+  entirely different embedded ISP config section (day/night/
+  usr_define_1-3) from the same sensor `.conf` file already in use, not a
+  separate file per mode.
+- `ak_vpss_get_cur_lumi`'s value is **inverted** relative to normal
+  luminance semantics - it goes UP as the scene gets darker (derived from
+  AE exposure-time statistics, not a direct light reading).
+- **GPIO map, confirmed on real hardware**: `gpio42`/`gpio81` = IR-cut
+  filter relay (from the camera's own `/etc/config/anyka_cfg.ini`),
+  `gpio5` = IR LED (found empirically, not from any string/devicetree
+  reference - see the memory file for how). **`gpio65` crashes the whole
+  camera when written to - never touch it, purpose unknown.**
 
-What's *not* yet verified: whether it actually runs correctly on the
-camera. See "Known unknowns" below for the specific struct-layout risks.
+See `BACKLOG.md` for what's deliberately deferred (audio RTSP delivery,
+2-way talk-back, ONVIF, PTZ, multi-client) and open questions.
 
 ## Building
 
@@ -109,74 +133,26 @@ toolchain's own copies of those four libraries alongside the binary, and
 whatever's in `rootfs/`/`appfs/`/`conffs/`, nothing else preinstalled, so
 anything extra has to be carried in ourselves.
 
-## Known unknowns (this is a POC, not a finished product)
+## Remaining known-unverified items
 
-Everything in `src/anyka_sdk.h` marked "unverified" is inferred from
-decompiled validation/usage code, not confirmed against real hardware
-output - expect to iterate once this actually runs on the camera:
+Everything structural about the core VI/VENC/audio pipeline (struct
+layouts, the day/night switch, GPIO map) has been confirmed against real
+hardware - the list above used to document a long chain of crashes and
+fixes here, now superseded by the "Status" section above and the memory
+system's full history. What's still genuinely open:
 
-- **`ak_vi_set_dev_attr`** - a three-round saga. First call attempt (with no
-  sensor config loaded yet) segfaulted inside `libplat_vpss.so`'s
-  `isp_3D_NR_create` -> `ion_alloc`; blamed on "dead code, zero static
-  xrefs" and replaced with `ak_vi_set_chn_attr` alone. That then failed
-  validation (rejected, not crashed) even after adding the real firmware's
-  sensor-cfg-load sequence (`ak_vi_load_sensor_cfg`/`ak_vi_get_sensor_resolution`/
-  `vi_dev_set_crop_attr`) - full decompile of `ak_vi_set_chn_attr` showed it
-  validates channel resolution against device-struct fields that **only
-  `ak_vi_set_dev_attr` ever writes**, and the "zero static xrefs" reasoning
-  was bogus all along: `anyka_ipc` doesn't statically import *any* `ak_vi_*`
-  symbol (confirmed via its ELF import table) - it resolves the whole API via
-  `dlsym`, invisible to xref search either way. `ak_vi_set_dev_attr` is back
-  in, now called after the sensor-cfg sequence - see `anyka_sdk.h` for the
-  now fully-documented struct. **That still crashed again**, in the exact
-  same spot (`ion_alloc` <- `isp_3D_NR_create` <- `ak_vi_set_dev_attr`,
-  confirmed via a second core dump). Root cause found by decompiling
-  `ion_alloc`/`ak_mem_init` in `libplat_mem.so`: any DMA allocation needs
-  `ak_mem_init()` called first (it self-initializes a circular linked list,
-  `mem_dma_list`, that `ion_alloc` unconditionally walks/splices into) -
-  nothing does this automatically, the real `anyka_ipc` must call it itself
-  very early at startup, and this POC never did on any prior attempt. Added
-  as the first call in `anyka_capture_init` - **confirmed on hardware: this
-  fixed it**, the whole VI pipeline (`ak_vi_set_dev_attr`, `ak_vi_set_chn_attr`
-  x2, `ak_vi_enable_dev`, `ak_vi_enable_chn`) now runs with zero failures.
-  `ak_vi_enable_dev` turned out to need a registered main+sub channel pair
-  (its decompile walks the channel list expecting exactly two entries per
-  device) - fixed by registering a second, unused placeholder channel.
-- **`AnykaEncodeParam`** - the next hardware run failed at `ak_venc_open`.
-  Decompiled `venc_check_and_format_param` (`libmpi_venc.so`) fully before
-  the next upload (per request) and found the struct this POC had been
-  using - twelve 4-byte fields, from the MuhammedKalkan/Anyka-Camera-Firmware
-  reference header - doesn't match this SDK build's actual parameter blob at
-  all. The real one is 0x3c (60) bytes, mostly `uint16_t` fields at specific
-  byte offsets (only profile/br_mode/jpeg_qlevel/chroma_mode/enc_out_type/
-  smart_mode are 4 bytes) - see the struct's own comment in `anyka_sdk.h`
-  for the full offset table. Bitrate in particular is **KBPS in a 16-bit
-  field**, not raw bps - the old code's `1024000` wouldn't even have fit.
-  `use_chn`/`enc_grp` don't exist in this struct at all, dropped. Verified
-  the rewritten struct's actual compiled offsets/size with a standalone
-  host-side `offsetof`/`sizeof` check before touching hardware - all match
-  the Ghidra-derived table exactly. Also sanity-checked every other Anyka
-  SDK call used anywhere in the POC (`ak_venc_close`, `ak_venc_request_idr`,
-  `ak_vi_close`, `ak_vi_disable_chn`, `ak_vi_disable_dev`, plus properly
-  decompiling `ak_venc_encode_frame`/`ak_venc_release_stream`/
-  `ak_vi_get_frame`/`ak_vi_release_frame` for the first time) - all already
-  matched the header. Not yet re-tested on real hardware.
-- **`AnykaViFrame`'s exact field layout** - only `vaddr_or_token` (offset
-  0x08) and `size` (offset 0x10, confirmed as `(w*h*3)/2` = YUV420) are
-  relied upon; whether `vaddr_or_token` is really a raw virtual address vs.
-  some other kind of handle is the single biggest open question for
-  `anyka_capture.c`'s NV12 Y/UV split assumption.
-- **`ak_venc_encode_frame`'s `param3`/`param4`** - passed as 0 here; `param3`
-  looked like it might be a second (UV) plane address in the decompile,
-  which would mean the Y-only pointer this POC passes is wrong for
-  semi-planar/NV12 input. First thing to check if the encoded video comes
-  out with corrupted or missing chroma.
-- **`frame_type` mapping** in `AnykaVencStream` (I/P/B) - best-effort guess.
+- **`frame_type` mapping** in `AnykaVencStream` (I/P/B) - best-effort
+  guess, never explicitly cross-checked against a real decoder's IDR
+  detection logic.
+- **G.711 A-law vs u-law** - `anyka_audio.c` picks `codec_type=0x11`
+  without knowing for certain which law that is; see `BACKLOG.md`.
+- Everything else deliberately deferred (audio delivery, talk-back,
+  ONVIF, PTZ live actuation, multi-client) - see `BACKLOG.md` for the
+  full list with context on why each was deferred.
 
-If the stream doesn't come up cleanly, start by adding `ak_print`-style
-logging around each Anyka SDK call's return code (they're all wired up to
-return real error codes per `../SDK_API_NOTES.md`) to see which call is
-actually failing, rather than assuming the RTSP/SmolRTSP side is at fault -
-that half was built against a locally-cross-compiled, link-verified copy of
-SmolRTSP and is much more likely to be correct than the hand-reconstructed
-Anyka struct layouts.
+If something doesn't come up cleanly on a fresh checkout, start by
+checking the log for `ak_print`-style Anyka SDK error codes (all wired up
+to return real codes per `../SDK_API_NOTES.md`) rather than assuming the
+RTSP/SmolRTSP side is at fault - that half has been stable throughout this
+project's hardware debugging; almost every real bug found lived in the
+Anyka SDK struct/call layer.
