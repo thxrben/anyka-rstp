@@ -40,9 +40,9 @@ keeps surfacing).
 - **No ONVIF** - SmolRTSP is RTSP-only. Point a plain RTSP client
   (`ffplay`, VLC, `ffprobe`) at `rtsp://<camera-ip>:8554/video`, don't
   expect NVR auto-discovery to find it.
-- **Not tested on real hardware yet** - see "Known unknowns" below.
+- **Real-hardware testing in progress (2026-08-05)** - see "Known unknowns" below.
 
-## Status: builds and links cleanly (2026-08-05), not yet run on hardware
+## Status: builds and links cleanly, real-hardware testing in progress (2026-08-05)
 
 The full pipeline - `fetch_libs.sh` -> `build.sh` -> `package.sh` - has been
 run for real: it cross-compiles, links against the actual on-device Anyka
@@ -115,8 +115,52 @@ Everything in `src/anyka_sdk.h` marked "unverified" is inferred from
 decompiled validation/usage code, not confirmed against real hardware
 output - expect to iterate once this actually runs on the camera:
 
-- **`AnykaViDevAttr` struct fields [1]-[4] and [11]** - purpose unknown,
-  currently zeroed.
+- **`ak_vi_set_dev_attr`** - a three-round saga. First call attempt (with no
+  sensor config loaded yet) segfaulted inside `libplat_vpss.so`'s
+  `isp_3D_NR_create` -> `ion_alloc`; blamed on "dead code, zero static
+  xrefs" and replaced with `ak_vi_set_chn_attr` alone. That then failed
+  validation (rejected, not crashed) even after adding the real firmware's
+  sensor-cfg-load sequence (`ak_vi_load_sensor_cfg`/`ak_vi_get_sensor_resolution`/
+  `vi_dev_set_crop_attr`) - full decompile of `ak_vi_set_chn_attr` showed it
+  validates channel resolution against device-struct fields that **only
+  `ak_vi_set_dev_attr` ever writes**, and the "zero static xrefs" reasoning
+  was bogus all along: `anyka_ipc` doesn't statically import *any* `ak_vi_*`
+  symbol (confirmed via its ELF import table) - it resolves the whole API via
+  `dlsym`, invisible to xref search either way. `ak_vi_set_dev_attr` is back
+  in, now called after the sensor-cfg sequence - see `anyka_sdk.h` for the
+  now fully-documented struct. **That still crashed again**, in the exact
+  same spot (`ion_alloc` <- `isp_3D_NR_create` <- `ak_vi_set_dev_attr`,
+  confirmed via a second core dump). Root cause found by decompiling
+  `ion_alloc`/`ak_mem_init` in `libplat_mem.so`: any DMA allocation needs
+  `ak_mem_init()` called first (it self-initializes a circular linked list,
+  `mem_dma_list`, that `ion_alloc` unconditionally walks/splices into) -
+  nothing does this automatically, the real `anyka_ipc` must call it itself
+  very early at startup, and this POC never did on any prior attempt. Added
+  as the first call in `anyka_capture_init` - **confirmed on hardware: this
+  fixed it**, the whole VI pipeline (`ak_vi_set_dev_attr`, `ak_vi_set_chn_attr`
+  x2, `ak_vi_enable_dev`, `ak_vi_enable_chn`) now runs with zero failures.
+  `ak_vi_enable_dev` turned out to need a registered main+sub channel pair
+  (its decompile walks the channel list expecting exactly two entries per
+  device) - fixed by registering a second, unused placeholder channel.
+- **`AnykaEncodeParam`** - the next hardware run failed at `ak_venc_open`.
+  Decompiled `venc_check_and_format_param` (`libmpi_venc.so`) fully before
+  the next upload (per request) and found the struct this POC had been
+  using - twelve 4-byte fields, from the MuhammedKalkan/Anyka-Camera-Firmware
+  reference header - doesn't match this SDK build's actual parameter blob at
+  all. The real one is 0x3c (60) bytes, mostly `uint16_t` fields at specific
+  byte offsets (only profile/br_mode/jpeg_qlevel/chroma_mode/enc_out_type/
+  smart_mode are 4 bytes) - see the struct's own comment in `anyka_sdk.h`
+  for the full offset table. Bitrate in particular is **KBPS in a 16-bit
+  field**, not raw bps - the old code's `1024000` wouldn't even have fit.
+  `use_chn`/`enc_grp` don't exist in this struct at all, dropped. Verified
+  the rewritten struct's actual compiled offsets/size with a standalone
+  host-side `offsetof`/`sizeof` check before touching hardware - all match
+  the Ghidra-derived table exactly. Also sanity-checked every other Anyka
+  SDK call used anywhere in the POC (`ak_venc_close`, `ak_venc_request_idr`,
+  `ak_vi_close`, `ak_vi_disable_chn`, `ak_vi_disable_dev`, plus properly
+  decompiling `ak_venc_encode_frame`/`ak_venc_release_stream`/
+  `ak_vi_get_frame`/`ak_vi_release_frame` for the first time) - all already
+  matched the header. Not yet re-tested on real hardware.
 - **`AnykaViFrame`'s exact field layout** - only `vaddr_or_token` (offset
   0x08) and `size` (offset 0x10, confirmed as `(w*h*3)/2` = YUV420) are
   relied upon; whether `vaddr_or_token` is really a raw virtual address vs.

@@ -42,9 +42,7 @@ message(STATUS "Anyka SDK libraries directory: ${ANYKA_LIBS_DIR}")
 
 # The exact 30-library set anyka_ipc itself links against (see
 # ../SDK_API_NOTES.md and the link-feasibility test that validated this
-# full set resolves cleanly) plus pthread/rt/dl, which the toolchain
-# splits out separately even though the device's own libc bundles them -
-# see deploy/README for why those three get bundled onto the SD card too.
+# full set resolves cleanly).
 set(ANYKA_SDK_LIBS
     app_ats app_osd_ex mpi_mux mpi_demux mpi_osd mpi_venc mpi_aenc mpi_adec
     plat_vi plat_ai plat_ao plat_vpss plat_isp_sdk plat_mem plat_thread
@@ -60,6 +58,21 @@ add_executable(anyka_rtsp_poc
 )
 target_include_directories(anyka_rtsp_poc PRIVATE src)
 target_link_directories(anyka_rtsp_poc PRIVATE "${ANYKA_LIBS_DIR}")
+# pthread/rt/dl/m are linked here only so the BUILD can resolve
+# pthread_create/clock_gettime/dlopen/sin-etc. symbols against the
+# cross-toolchain's stub .so files - deploy/build.sh's patchelf step
+# afterwards strips the resulting DT_NEEDED entries for
+# libpthread.so.0/librt.so.0/libdl.so.0/libm.so.0 again. See the comment
+# in deploy/build.sh for why: those four .so files come from the
+# toolchain's own uClibc 0.9.33.2 and can never dynamically load against
+# the camera's actual runtime libc (uClibc 1.0.28) - static linking them
+# doesn't work either (needs _dl_allocate_static_tls/__libc_setup_tls,
+# which only a matching dynamic loader provides). The camera's libc.so.0
+# already exports every one of these symbols directly (confirmed via
+# readelf, same as anyka_ipc's own NEEDED list - just libc.so.0, no
+# separate pthread/rt/dl/m), so once the DT_NEEDED entries pointing at
+# the incompatible stubs are gone, the dynamic linker resolves them from
+# libc.so.0 like it does for anyka_ipc.
 target_link_libraries(anyka_rtsp_poc PRIVATE
     smolrtsp
     ${ANYKA_SDK_LIBS}

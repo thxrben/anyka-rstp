@@ -1,11 +1,17 @@
+/* vdprintf (used by RobustFdWriter_vwritef below) is POSIX.1-2008, not
+ * plain C - needs this defined before any header pulls in <stdio.h>. */
+#define _GNU_SOURCE
+
 #include "rtsp_session.h"
 
 #include <smolrtsp.h>
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -242,7 +248,26 @@ static void send_encoded_frame(RtspSession *session, const uint8_t *data, size_t
         count++;
     }
 
-    const SmolRTSP_RtpTimestamp ts = SmolRTSP_RtpTimestamp_SysClockUs(0);
+    /* SmolRTSP_RtpTimestamp_SysClockUs takes the actual current time in
+     * microseconds (per its own doc comment in rtp_transport.h) - NOT a
+     * flag meaning "use the system clock automatically". Passing a literal
+     * 0 (as this previously did) means every single frame, for the entire
+     * connection, gets the exact same RTP timestamp - `compute_timestamp`
+     * reduces to a flat 0 regardless of clock_rate. Every RTP packet in
+     * the whole stream then looks like it belongs to the same instant,
+     * which is a very plausible reason VLC would give up after one frame
+     * (2026-08-05, found via source/header reading after a report that a
+     * confirmed-fixed write path still only delivered a single frame
+     * before the *client* sent TEARDOWN - pointed at RTP-level state
+     * rather than a transport-level bug). Fixed to use real elapsed time
+     * via CLOCK_MONOTONIC (avoids issues if this device's wall clock ever
+     * gets NTP-adjusted mid-stream; RTP timestamps only need to advance
+     * consistently, not be wall-clock-accurate). */
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const uint64_t now_us =
+        (uint64_t)now.tv_sec * 1000000ULL + (uint64_t)(now.tv_nsec / 1000);
+    const SmolRTSP_RtpTimestamp ts = SmolRTSP_RtpTimestamp_SysClockUs(now_us);
     for (size_t i = 0; i < count; i++) {
         SmolRTSP_NalUnit nalu = {
             .header = SmolRTSP_NalHeader_H264(SmolRTSP_H264NalHeader_parse(starts[i][0])),
@@ -254,6 +279,99 @@ static void send_encoded_frame(RtspSession *session, const uint8_t *data, size_t
         }
     }
 }
+
+/*
+ * smolrtsp's own `smolrtsp_fd_writer` (src/writer/fd.c) does a single plain
+ * `write()` call and returns whatever it returns; `SmolRTSP_TcpTransport_transmit`
+ * (src/transport/tcp.c) then treats anything other than "wrote exactly the
+ * whole interleaved frame" as a hard, permanent -1 failure. `client_fd` is
+ * put in O_NONBLOCK below (so the RTSP *request* side of the loop can poll()
+ * without blocking), which means a `write()` of a large fragmented H.264
+ * frame's RTP packets can legitimately return a short count (TCP send buffer
+ * partially full) or -1/EAGAIN (completely full) as ordinary, expected
+ * behavior - neither is a real error, but smolrtsp's single-shot write
+ * treats both as fatal, permanently corrupting the interleaved stream framing
+ * (a short write leaves a partial frame on the wire with no way to resync)
+ * after which every subsequent write silently keeps "succeeding" from
+ * smolrtsp's perspective while the client's parser is desynced - explaining
+ * the "one frame only, silently stuck" symptom (2026-08-05, confirmed via
+ * source reading after `perror("rtsp: failed to send RTP/NAL packet")`
+ * printed a nonsensical "No such file or directory" - a giveaway that the
+ * errno being reported was stale/unrelated, not from a real socket error).
+ *
+ * Fix: a small custom SmolRTSP_Writer that loops until the full buffer is
+ * actually written, treating a short write as "keep going" and EAGAIN as
+ * "wait for POLLOUT and retry", only returning a real failure on a genuine
+ * hard error. Implemented here (not by patching vendored smolrtsp) because
+ * CMake FetchContent re-fetches smolrtsp into build/_deps from a pinned
+ * commit on every `rm -rf build`, which would silently discard any edit
+ * made there.
+ */
+typedef int RobustFdWriter;
+
+static ssize_t RobustFdWriter_write(VSelf, CharSlice99 data) {
+    VSELF(RobustFdWriter);
+    assert(self);
+
+    size_t total = 0;
+    while (total < data.len) {
+        ssize_t n = write(*self, data.ptr + total, data.len - total);
+        if (n > 0) {
+            total += (size_t)n;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = {.fd = *self, .events = POLLOUT};
+            if (poll(&pfd, 1, -1) < 0 && errno != EINTR) {
+                return -1;
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        /* n == 0 (shouldn't happen for a socket) or a genuine hard error. */
+        return -1;
+    }
+    return (ssize_t)total;
+}
+
+static void RobustFdWriter_lock(VSelf) {
+    VSELF(RobustFdWriter);
+    (void)self;
+}
+
+static void RobustFdWriter_unlock(VSelf) {
+    VSELF(RobustFdWriter);
+    (void)self;
+}
+
+static size_t RobustFdWriter_filled(VSelf) {
+    VSELF(RobustFdWriter);
+    (void)self;
+    return 0;
+}
+
+static int RobustFdWriter_vwritef(VSelf, const char *restrict fmt, va_list ap) {
+    VSELF(RobustFdWriter);
+    assert(self);
+    assert(fmt);
+    return vdprintf(*self, fmt, ap);
+}
+
+static int RobustFdWriter_writef(VSelf, const char *restrict fmt, ...) {
+    VSELF(RobustFdWriter);
+    assert(self);
+    assert(fmt);
+
+    va_list ap;
+    va_start(ap, fmt);
+    const int ret = RobustFdWriter_vwritef(self, fmt, ap);
+    va_end(ap);
+    return ret;
+}
+
+impl(SmolRTSP_Writer, RobustFdWriter);
 
 void rtsp_handle_client(int client_fd, const AnykaCaptureConfig *capture_cfg) {
     RtspSession session = {
@@ -268,7 +386,7 @@ void rtsp_handle_client(int client_fd, const AnykaCaptureConfig *capture_cfg) {
     int flags = fcntl(client_fd, F_GETFL, 0);
     fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
 
-    SmolRTSP_Writer writer = smolrtsp_fd_writer(&session.client_fd);
+    SmolRTSP_Writer writer = DYN(RobustFdWriter, SmolRTSP_Writer, &session.client_fd);
     SmolRTSP_Controller controller = DYN(RtspSession, SmolRTSP_Controller, &session);
 
     static char buf[RECV_BUF_SIZE];

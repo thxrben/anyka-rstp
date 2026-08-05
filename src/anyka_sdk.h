@@ -26,9 +26,31 @@ extern "C" {
  * Video Input (libplat_vi.so, confirmed version string "libplat_vi V3.0.02")
  * ---------------------------------------------------------------------- */
 
-/* Recovered from ak_vi_set_dev_attr's own validation/alignment code.
- * Words [1..4] are untouched by that function - purpose unverified, zero
- * them. Word [11] is logged but not otherwise decoded - purpose unverified. */
+/* Fully reverse-engineered from ak_vi_set_dev_attr's own decompile
+ * (Ghidra, 2026-08-05, second pass). This is the ONLY function in
+ * libplat_vi.so that writes the device struct's res_width/res_height
+ * fields (dev_base+0x30/+0x34, via a straight memcpy of this whole struct
+ * to dev_base+0xc) - and those exact fields are what ak_vi_set_chn_attr
+ * later validates a channel's requested width/height against. Skipping
+ * this call is why a bare ak_vi_set_chn_attr was rejected even after
+ * loading the sensor ISP config: the bounds it checks were never set to
+ * anything but 0.
+ *
+ * CAUTION: an earlier standalone test of this call segfaulted on real
+ * hardware, deep inside libplat_vpss.so's isp_3D_NR_create -> libplat_mem.so's
+ * ion_alloc. At the time this was blamed on the function being "dead code
+ * never called by anyka_ipc" (zero static xrefs found) - that reasoning
+ * turned out to be invalid: anyka_ipc doesn't statically import *any*
+ * ak_vi_* symbol (confirmed via its ELF import table), it resolves the
+ * entire API via dlsym from a string table that contains this function's
+ * name right next to ak_vi_set_chn_attr's, so "no static xrefs" proves
+ * nothing about whether the real firmware calls it. The more likely
+ * explanation for the earlier crash: isp_3D_NR_create sizes its buffer
+ * from THIS call's crop width/height, and at the time of that test the ISP/
+ * sensor config had not been loaded yet (ak_vi_load_sensor_cfg wasn't being
+ * called at all). Now that the sensor cfg -> get_sensor_resolution -> crop
+ * sequence runs first, this is being retried - still unconfirmed on real
+ * hardware, watch for a repeat segfault here specifically. */
 typedef struct {
     uint32_t dev_id;        /* [0] must equal the dev_id passed to the call */
     uint32_t _reserved1;    /* [1] unverified, zero it */
@@ -37,35 +59,84 @@ typedef struct {
     uint32_t _reserved4;    /* [4] unverified, zero it */
     uint32_t crop_left;     /* [5] x offset */
     uint32_t crop_top;      /* [6] y offset */
-    uint32_t width;         /* [7] gets aligned up to 32px by the library */
-    uint32_t height;        /* [8] gets aligned up to 8px by the library */
-    uint32_t res_width;     /* [9] rewritten in place, aligned width out */
-    uint32_t res_height;    /* [10] rewritten in place, aligned height out */
-    uint32_t _unknown11;    /* [11] logged only, purpose unverified */
-    uint32_t res2_width;    /* [12] second/sub-stream width, aligned to 32px */
-    uint32_t res2_height;   /* [13] second/sub-stream height, aligned to 8px */
+    uint32_t width;         /* [7] crop width - feeds isp_3D_NR_create's
+                              * buffer size directly, must be real/nonzero */
+    uint32_t height;        /* [8] crop height - same caveat as width */
+    uint32_t res_width;     /* [9] main-stream max width; validated range
+                              * [18, 2593], aligned to 32px; this (aligned)
+                              * value becomes the max ak_vi_set_chn_attr
+                              * checks channel width against */
+    uint32_t res_height;    /* [10] main-stream max height; validated range
+                              * [18, 2593], aligned to 8px; becomes the max
+                              * ak_vi_set_chn_attr checks channel height
+                              * against */
+    uint32_t _unknown11;    /* [11] logged only ("vi%d_frame_rate=%d"),
+                              * purpose/validation unverified */
+    uint32_t res2_width;    /* [12] sub-stream max width; validated range
+                              * [18, 1281] AND must be <= crop width [7],
+                              * aligned to 32px */
+    uint32_t res2_height;   /* [13] sub-stream max height; same range/<=
+                              * crop-height [8] constraint, aligned to 8px */
 } AnykaViDevAttr;
 
-/* Output of ak_vi_get_frame - 0x38 (56) bytes, only the fields we could
- * confirm from the decompile are named; rest kept as padding. OFFSETS ARE
- * IN BYTES here (unlike AnykaViDevAttr, which mirrors the library's own
- * word-pointer arithmetic) since this one is filled in by the library, not
- * validated field-by-field by code we could read. */
+/* Fields, from ak_vi_set_chn_attr's decompiled bounds/logging:
+ *  [0] chn_id     - must equal the `chn` argument passed to the call
+ *  [1] frame_rate - packed (num<<16 | den); 0 skips fps validation/set
+ *                   entirely (leaves whatever the sensor/ISP already has)
+ *  [2] width      - rewritten in place by the library, aligned up to 32px;
+ *                   validated against the device's max width for this chn
+ *  [3] height     - rewritten in place, aligned up to 8px; validated
+ *                   against the device's max height for this chn
+ *  [4] frame_depth - buffer count, must be in [2,4] inclusive (checked as
+ *                   unsigned frame_depth-2 < 3)
+ * chn 0-3 take this normal path; chn 4/5 (raw channel index, not this
+ * struct's chn_id) redirect internally to vi_set_third_chn_attr instead -
+ * not used by this POC (only chn 0, the main stream, is used).
+ */
 typedef struct {
-    uint32_t _pad0;         /* +0x00 unverified */
-    uint32_t _pad4;         /* +0x04 unverified */
-    void *vaddr_or_token;   /* +0x08 passed back into vi_dev_release_frame */
-    uint32_t _pad0c;        /* +0x0c unverified (uStack_40 in the decompile) */
-    uint32_t size;          /* +0x10 = (height*width*3)/2 -> confirms YUV420 */
-    uint32_t _pad14;
-    uint32_t _pad18;        /* +0x18 unverified (uStack_48) */
-    uint32_t _pad1c;        /* +0x1c unverified (uStack_44) */
-    uint32_t _pad20;        /* +0x20 unverified (uStack_3c) */
-    uint32_t _pad24;        /* +0x24 unverified (uStack_38) */
-    uint32_t _pad28;        /* +0x28 unverified (uStack_34) */
-    uint32_t _pad2c;
-    uint32_t _pad30;
-    uint32_t _pad34;        /* +0x34 unverified (uStack_30) */
+    uint32_t chn_id;
+    uint32_t frame_rate;
+    uint32_t width;
+    uint32_t height;
+    uint32_t frame_depth;
+} AnykaChnAttr;
+
+/* Output of ak_vi_get_frame - 0x24 (36) bytes total, NOT 0x38 like earlier
+ * rounds guessed. Byte-accurate layout reverse-engineered 2026-08-05 by
+ * fully tracing vi_to_channel_ (libplat_vi.so 0x12654, which Ghidra's own
+ * auto-analysis had already typed as a 36-byte struct named "param_struct"
+ * with named fields - `get_struct_layout` confirms it directly) and the
+ * data flow feeding it from vi_dev_get_frame/ak_vi_get_frame_ex.
+ *
+ * CRITICAL FIX: earlier rounds assumed a data pointer lived at +0x08 (named
+ * "vaddr_or_token") and a size at +0x10 - WRONG on both counts, and the
+ * actual root cause of every single encoder failure so far (0xd000006,
+ * hangs, segfault) - we were feeding ak_venc_encode_frame a raw TIMESTAMP
+ * value disguised as a pointer. The real frame data address is `token` at
+ * +0x00 - confirmed as the V4L2 buffer's `m.userptr` union field
+ * (vi_dev_get_frame's ioctl setup writes `memory=2` i.e. V4L2_MEMORY_USERPTR
+ * at the right offset into its internal v4l2_buffer copy, so DQBUF returns
+ * the same userspace-supplied virtual address back - already a real usable
+ * vaddr, no extra dereference needed). The real frame size is `frame_size`
+ * at +0x04 (traced from ak_vi_get_frame_ex's own `(width*height*3)/2`
+ * computation, which earlier rounds correctly identified the VALUE of but
+ * attributed to the wrong offset).
+ *
+ * ak_vi_release_frame (0x15344) independently corroborates this layout: it
+ * reads `*param_2` (== token, +0x00) and `param_2[6]` (== +0x18, `seq_no`
+ * here) to identify which buffer to release - never touches +0x08 or
+ * +0x10 - so release calls were unaffected by the old wrong offsets (we
+ * always passed the whole struct through blind). */
+typedef struct {
+    void *token;          /* +0x00 real V4L2 userptr - frame Y-plane vaddr */
+    uint32_t frame_size;  /* +0x04 = (height*width*3)/2 -> confirms YUV420 */
+    uint32_t ts;           /* +0x08 timestamp (low/combined part) */
+    uint32_t ts_hi;          /* +0x0c timestamp (high part or 2nd half) */
+    uint32_t frame_count;      /* +0x10 monotonic frame counter */
+    uint32_t _unused14;          /* +0x14 unverified ("uvarx"), unset by vi_to_channel_ */
+    uint32_t seq_no;                /* +0x18 real V4L2 sequence number */
+    uint32_t _unused1c;               /* +0x1c unverified ("uvary"), unset */
+    void *memRegion;                    /* +0x20 motion-detect stat buffer, ak_mem_free'd by ak_vi_release_frame if nonzero */
 } AnykaViFrame;
 
 int ak_vi_open(unsigned int dev_id);
@@ -75,14 +146,51 @@ int ak_vi_set_dev_attr(unsigned int dev_id, AnykaViDevAttr *attr);
 int ak_vi_get_dev_attr(unsigned int dev_id, AnykaViDevAttr *attr_out);
 int ak_vi_enable_chn(int chn);
 int ak_vi_disable_chn(int chn);
-int ak_vi_set_chn_attr(unsigned int chn, void *attr);
+int ak_vi_set_chn_attr(unsigned int chn, AnykaChnAttr *attr);
 int ak_vi_get_chn_attr(unsigned int chn, void *attr_out);
 int ak_vi_get_frame(int chn, AnykaViFrame *frame_out);
 int ak_vi_release_frame(int chn, AnykaViFrame *frame);
 int ak_vi_close(unsigned int dev_id);
 int ak_vi_switch_mode(void *handle, int mode);
-int ak_vi_get_sensor_resolution(void *handle, void *res_out);
-int ak_vi_load_sensor_cfg(const char *config_file_or_dir);
+
+/* Output of ak_vi_get_sensor_resolution - just delegates straight to
+ * vi_dev_get_sensor_crop(dev_id, &out->width, &out->height) per its
+ * decompile, confirmed 2026-08-05 (anyka-rtsp-poc project). */
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+} AnykaSensorRes;
+
+int ak_vi_get_sensor_resolution(unsigned int dev_id, AnykaSensorRes *res_out);
+
+/* Real signature is (dev_id, path), not just (path) - confirmed 2026-08-05
+ * from anyka_ipc's start_ipc_app, which calls this right after ak_vi_open
+ * with dev_id=0 and a path read from /tmp/isptmp.txt (itself written by
+ * /usr/sbin/sensor_driver_install.sh at boot: the full path to the matched
+ * *.conf file for the detected sensor, e.g. under /usr/local). This call
+ * loads and applies that ISP config (drives the "[isp.conf]version:..."/
+ * "[isp_module_init]"/"[isp_set_sensor_fps]" log lines) - skipping it is
+ * very likely why a fresh ak_vi_set_chn_attr call fails validation (the
+ * device's cached max-resolution bounds it checks against never get set).
+ * anyka_ipc never checks whether /tmp/isptmp.txt already exists before
+ * reading it (main.sh already ran sensor_driver_install.sh once at boot,
+ * long before this POC gets a chance to run), so this POC just reads the
+ * already-present file rather than re-running that script itself. */
+int ak_vi_load_sensor_cfg(unsigned int dev_id, const char *config_path);
+
+/* Not "ak_"-prefixed (an internal/lower-level export, not part of the
+ * public ak_vi_* namespace) but still directly callable - anyka_ipc calls
+ * it directly too. Raw V4L2-ioctl-based crop setter operating on the
+ * physical /dev/v4l-subdev0 node, confirmed from its own decompile
+ * (VIDIOC_QUERYCAP/CROPCAP/S_CROP-style ioctls, no relation to the
+ * AnykaChnAttr resolution validation despite the similar-sounding name -
+ * that's cached elsewhere, most likely as a side effect of
+ * isp_match_sensor_cfgfile inside ak_vi_load_sensor_cfg above). Called by
+ * anyka_ipc as vi_dev_set_crop_attr(dev_id, 0, 0, native_width,
+ * native_height) - full sensor frame, no actual cropping - right after
+ * ak_vi_get_sensor_resolution. */
+int vi_dev_set_crop_attr(unsigned int dev_id, int crop_left, int crop_top,
+                          int width, int height);
 
 /* ---------------------------------------------------------------------- *
  * Video Encoder (libmpi_venc.so, confirmed version string "libmpi_venc V1.0.29")
@@ -96,21 +204,11 @@ enum anyka_profile_mode {
     ANYKA_PROFILE_BASE,
 };
 
-enum anyka_encode_use_chn {
-    ANYKA_ENCODE_MAIN_CHN = 0,
-    ANYKA_ENCODE_SUB_CHN,
-};
-
-enum anyka_encode_group_type {
-    ANYKA_ENCODE_RECORD = 0,
-    ANYKA_ENCODE_MAINCHN_NET,
-    ANYKA_ENCODE_SUBCHN_NET,
-    ANYKA_ENCODE_PICTURE,
-};
-
 enum anyka_bitrate_ctrl_mode {
-    ANYKA_BR_MODE_CBR = 0,
-    ANYKA_BR_MODE_VBR,
+    ANYKA_BR_MODE_CBR = 0,  /* the only two values venc_check_and_format_param
+                              * actually accepts (values 2/3 are explicitly
+                              * rejected as "NOT support") */
+    ANYKA_BR_MODE_VBR = 1,
 };
 
 enum anyka_encode_output_type {
@@ -119,23 +217,61 @@ enum anyka_encode_output_type {
     ANYKA_HEVC_ENC_TYPE,
 };
 
-/* Reference-header shape (MuhammedKalkan/Anyka-Camera-Firmware's ak_venc.h);
- * our binary's venc_compare_and_format_param explicitly treats width/height/
- * profile/enc_out_type as immutable after ak_venc_open, matching this. Not
- * independently verified byte-for-byte against our exact SDK build. */
+/* Byte-accurate layout reverse-engineered 2026-08-05 from libmpi_venc.so's
+ * venc_check_and_format_param (called by ak_venc_open, address 0x128c8),
+ * which reads every one of these fields at the exact byte offset shown by
+ * ushort-indexed/uint-cast pointer arithmetic on its raw input pointer -
+ * NOT the same shape as the MuhammedKalkan/Anyka-Camera-Firmware reference
+ * header this was originally (wrongly) modeled on. That earlier version
+ * used twelve 4-byte fields and does not match this SDK build at all -
+ * confirmed on real hardware: ak_venc_open failed immediately when called
+ * with it (predictably: e.g. the old single 32-bit "bps" field doesn't
+ * exist here at all, and a bps-range value like 1024000 wouldn't fit in
+ * the real 16-bit bitrate field anyway).
+ *
+ * Total size is exactly 0x3c (60) bytes - confirmed from ak_venc_open's own
+ * memcpy(dst, param_1, 0x3c) of this same struct. Field types below (u16 vs
+ * u32) were chosen so natural C struct alignment reproduces these offsets
+ * without needing pragma pack; reserved fields are there anyway for
+ * self-documentation. Fields not read by venc_check_and_format_param at
+ * all (there is no validation gap - every byte from 0x00-0x3c is either a
+ * real field or an explicit reserved slot here) are zeroed safely. */
 typedef struct {
-    uint32_t width;         /* must be divisible by 4 */
-    uint32_t height;        /* must be divisible by 4 */
-    int32_t minqp;          /* [20,25] typical */
-    int32_t maxqp;          /* [45,50] typical */
-    int32_t fps;
-    int32_t goplen;
-    int32_t bps;            /* target bitrate */
-    int32_t profile;        /* enum anyka_profile_mode */
-    int32_t use_chn;        /* enum anyka_encode_use_chn */
-    int32_t enc_grp;        /* enum anyka_encode_group_type */
-    int32_t br_mode;        /* enum anyka_bitrate_ctrl_mode */
-    int32_t enc_out_type;   /* enum anyka_encode_output_type */
+    uint16_t width;             /* 0x00 */
+    uint16_t height;             /* 0x02 */
+    uint16_t fps;                 /* 0x04 */
+    uint16_t goplen;              /* 0x06, valid [1,1000] */
+    uint16_t bitrate_kbps;         /* 0x08, target bitrate in KBPS (not bps -
+                                    * this is a 16-bit field, max 65535) */
+    uint16_t bitrate_max_kbps;      /* 0x0a, must be >= bitrate_kbps */
+    uint32_t profile;                /* 0x0c, valid [0,3] for h264 (exact
+                                       * semantic mapping per value unverified -
+                                       * see enum anyka_profile_mode) */
+    uint32_t br_mode;                 /* 0x10, enum anyka_bitrate_ctrl_mode -
+                                        * ONLY 0 or 1 accepted */
+    uint16_t initqp;                   /* 0x14, <=100, must be within
+                                         * [minqp,maxqp] for h264/h265 */
+    uint16_t minqp;                     /* 0x16 */
+    uint16_t maxqp;                      /* 0x18, h264/h265: minqp<=maxqp<=0x33 (51) */
+    uint16_t _reserved1a;                 /* 0x1a, unread, zero it */
+    uint32_t jpeg_qlevel;                  /* 0x1c, valid [0,3], always
+                                             * validated even for non-JPEG */
+    uint32_t chroma_mode;                   /* 0x20, valid [0,2] */
+    uint32_t enc_out_type;                    /* 0x24, enum anyka_encode_output_type */
+    uint32_t _reserved28;                      /* 0x28, copied through
+                                                 * unvalidated, zero it */
+    uint16_t enc_level;                         /* 0x2c, valid [10,50] -
+                                                  * likely an H.264/H.265
+                                                  * "level" value, exact
+                                                  * encoding unverified */
+    uint16_t _reserved2e;                        /* 0x2e, unread, zero it */
+    uint32_t smart_mode;                          /* 0x30, valid [0,3], 0=off */
+    uint16_t smart_goplen;                          /* 0x34, valid [0,1000) */
+    uint16_t smart_quality;                          /* 0x36, valid [0,100] */
+    uint16_t smart_static_value;                      /* 0x38, valid [0,0x300] */
+    uint16_t _reserved3a;                              /* 0x3a, pads struct
+                                                         * to the required
+                                                         * 0x3c (60) bytes */
 } AnykaEncodeParam;
 
 /* Output of ak_venc_encode_frame - byte offsets per the decompile:
@@ -157,8 +293,32 @@ typedef struct {
 int ak_venc_open(AnykaEncodeParam *param, int *handle_id_out);
 int ak_venc_set_attr(unsigned int handle_id, AnykaEncodeParam *param);
 int ak_venc_get_attr(unsigned int handle_id, AnykaEncodeParam *param_out);
+/* 3rd arg ("param3") is passed straight through into the frame descriptor
+ * handed to AKV_Encoder_Process, unverified purpose (this POC passes 0,
+ * matches known-working call #1). 4th arg is the UV/chroma plane address,
+ * NOT a generic flag - confirmed 2026-08-05 from the decompile (nonzero
+ * drives a stride/format computation and gets stored into the frame
+ * descriptor); the real firmware's VI->VENC feeder always passes a real
+ * pointer here. Passing NULL is why a real hardware encode job hung
+ * forever.
+ *
+ * Must be a VIRTUAL address, NOT physical - confirmed 2026-08-05 at the
+ * instruction level: a core dump with a physical UV address crashed inside
+ * AKV_Encoder_Process on a plain `ldrh r2,[r3,#2]!`, a genuine ARM CPU load
+ * dereferencing this pointer directly (gdb disassembly of the faulting PC;
+ * r3 at fault time was our computed physical address, confirming it really
+ * was being read, not just stored). A physical DRAM address is never
+ * mapped into this process's address space, so any direct CPU load faults
+ * immediately. This is unlike the Y-plane pointer, which
+ * ak_venc_encode_frame's own decompile shows genuinely DOES get translated
+ * virtual->physical internally via ak_mem_dma_vaddr2paddr before use - that
+ * part is correct as-is and needs no caller-side translation. An earlier
+ * theory (now disproven) held the opposite - that UV needed physical
+ * translation too - based on a misdiagnosed crash that was actually caused
+ * by an unrelated bug (the Y pointer being garbage due to AnykaViFrame's
+ * struct layout being wrong, fixed the same round; see anyka_capture.c). */
 int ak_venc_encode_frame(
-    unsigned int handle_id, void *yuv_vaddr, int size_or_plane2, int force_flag,
+    unsigned int handle_id, void *yuv_vaddr, int param3, void *uv_vaddr,
     AnykaVencStream *out);
 int ak_venc_release_stream(unsigned int handle_id, AnykaVencStream *stream);
 int ak_venc_request_idr(unsigned int handle_id);
@@ -173,6 +333,22 @@ const char *ak_venc_get_version(void);
 void *ak_mem_dma_alloc_(int pool, unsigned int size, const char *tag, unsigned int ts);
 void ak_mem_dma_free(void *ptr);
 int ak_mem_dma_vaddr2paddr(void *vaddr, unsigned int *paddr_out);
+
+/* REQUIRED before any DMA allocation (ak_mem_dma_alloc_, and anything that
+ * calls it internally like ak_vi_set_dev_attr's isp_3D_NR_create path) -
+ * confirmed 2026-08-05 by decompiling libplat_mem.so: this is the only
+ * place mem_dma_list's circular self-pointers get set up
+ * (mem_dma_list.next = mem_dma_list.prev = &mem_dma_list). Skipping it
+ * leaves that list zeroed, so the first real DMA alloc walks a null
+ * pointer while splicing itself into the list - this is what crashed
+ * anyka-rtsp-poc twice (ion_alloc <- isp_3D_NR_create <- ak_vi_set_dev_attr),
+ * not anything ISP/sensor-state related as first assumed. Nothing in
+ * libplat_mem.so calls this automatically (its library constructor only
+ * does the standard __register_frame_info EH-frame setup) - the real
+ * anyka_ipc must call this itself very early in its own startup, well
+ * before any VI/ISP setup. trace_flag/dma_trace_flag are debug-logging
+ * toggles (each must be 0 or 1); pass 0,0 for no extra tracing. */
+int ak_mem_init(unsigned int trace_flag, unsigned int dma_trace_flag);
 
 /* ---------------------------------------------------------------------- *
  * Common plumbing used across all Anyka SDK libraries.
