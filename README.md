@@ -4,9 +4,15 @@ A standalone RTSP server for the Tuya IPC camera (Anyka AK3918EV331 SoC),
 built from scratch against the real on-device Anyka SDK libraries
 (hardware H.264 video capture/encode, G.711 audio capture/encode) and
 [SmolRTSP](https://github.com/OpenIPC/smolrtsp) for the RTSP/RTP protocol
-layer. Runs alongside the existing (patched) `anyka_ipc` on port 8554 -
-it does not replace it, feed the hardware watchdog, or touch `anyka_ipc`
-in any way, so a crash here can't brick anything.
+layer. Designed to run alongside the existing (patched) `anyka_ipc` on a
+different port (8554) without touching it - but per the current
+deployment decision, `anyka_ipc` is deliberately not started, and this
+project is the sole application running on-device. This does mean the
+hardware watchdog (normally fed by `anyka_ipc`'s own thread) isn't being
+fed by anything - confirmed non-fatal on this specific device (the HW
+watchdog isn't enabled by default here, see memory
+`phase-6-network-investigation.md`), but worth knowing if that config
+ever changes.
 
 Confirmed working end to end on real hardware: color H.264 video,
 automatic day/night IR switching, G.711 A-law audio as a second RTP
