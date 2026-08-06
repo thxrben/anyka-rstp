@@ -4,15 +4,15 @@
  * implemented directly in anyka_ipc (no separate SDK library), fully
  * reverse-engineered in ../docs/ptz_motors.md and SDK_API_NOTES.md.
  *
- * SAFETY (read this before changing anything here): these servos have NO
- * physical safety stops. No confirmed software- or kernel-side range clamp
- * was found during reverse-engineering - if one exists at all, it's
- * somewhere inside the kernel driver behind the ioctl boundary, unverified.
- * Every move this module allows is small, relative to a freshly-read
- * current position (never a raw caller-supplied absolute target), and
- * hard-capped at ANYKA_PTZ_MAX_STEPS_PER_MOVE regardless of what's
- * requested. Do not add a way to bypass that cap without a confirmed,
- * documented reason.
+ * SAFETY: these servos have NO physical safety stops, and no confirmed
+ * software- or kernel-side range clamp was found during
+ * reverse-engineering (see docs/ptz_motors.md). Per explicit user
+ * request (2026-08-06) the step-count cap this module previously
+ * enforced has been removed, so callers are responsible for sane
+ * values - this module's only remaining built-in safeguard is computing
+ * every move relative to a freshly-read current position (never a raw
+ * caller-supplied absolute target), so a stale assumption about "current
+ * position" can't silently compound across repeated calls.
  */
 #ifndef ANYKA_PTZ_H
 #define ANYKA_PTZ_H
@@ -37,12 +37,20 @@ int anyka_ptz_read_position(AnykaPtzAxis axis, int *steps_out);
 /* Moves `axis` by `delta_steps` relative to a position read FRESH at the
  * start of this call (never trusts a caller's/caller's own stale idea of
  * "current position" - so a wrong assumption can't silently compound
- * across repeated calls). `delta_steps` is clamped to
- * +/-ANYKA_PTZ_MAX_STEPS_PER_MOVE regardless of the requested value.
- * Issues STOP first if the motor reports itself as already moving
- * (matches the real firmware's own platform_ptz_issue_move behavior).
- * Returns 0 on success, -1 on failure. */
+ * across repeated calls). No cap on `delta_steps` - caller's
+ * responsibility (see SAFETY note above). Issues STOP first if the motor
+ * reports itself as already moving (matches the real firmware's own
+ * platform_ptz_issue_move behavior). Returns 0 on success, -1 on
+ * failure. */
 int anyka_ptz_move_relative(AnykaPtzAxis axis, int delta_steps);
+
+/* ONVIF ContinuousMove semantics: drives `axis` toward a far-away target
+ * in the given direction (+1, -1, or 0 to just stop) and keeps going
+ * until anyka_ptz_stop is called - unlike anyka_ptz_move_relative, this
+ * is NOT a single bounded nudge, it's meant for "move while a button is
+ * held, stop on release" callers (e.g. an ONVIF PTZ client). Returns 0
+ * on success, -1 on failure. */
+int anyka_ptz_move_continuous(AnykaPtzAxis axis, int direction);
 
 /* Immediately issues the STOP ioctl (0x40046d42). Safe to call any time,
  * including when nothing is moving - use this as an emergency stop. */

@@ -29,15 +29,17 @@
 #define PTZ_IOCTL_STOP 0x40046d42
 #define PTZ_IOCTL_STATUS 0x40046d43
 
-/* Hard cap, independent of whatever a caller requests - see anyka_ptz.h's
- * safety note. Chosen conservatively small (the real firmware's own
- * cycle-step-count is unknown to us - see below - so this is a step COUNT
- * cap, not a degree cap; how many degrees this actually corresponds to is
- * unverified until a real read-position/move/read-position round trip is
- * observed on hardware). Deliberately NOT exposed as a runtime-configurable
- * value - change the constant and rebuild if it ever needs to change, so
- * there's no accidental way to raise it at runtime. */
-#define ANYKA_PTZ_MAX_STEPS_PER_MOVE 20
+/* Large sentinel used by anyka_ptz_move_continuous to drive toward a
+ * far-away target in the requested direction - real ONVIF ContinuousMove
+ * semantics are "keep moving until Stop", not a single bounded nudge, so
+ * the target itself is deliberately unreachable; anyka_ptz_stop is what's
+ * expected to actually halt it (matches how a client like Frigate uses
+ * this: ContinuousMove on button-down, Stop on button-up). No relation to
+ * the real firmware's degree-range constants (355 deg pan / 65 deg tilt,
+ * see docs/ptz_motors.md) since the steps-per-degree conversion factor
+ * is still unknown - this is just "far enough that a bounded hold
+ * duration will never reach it". */
+#define ANYKA_PTZ_CONTINUOUS_TARGET_STEPS 1000000
 
 static const char *PTZ_DEV_PATH[2] = {
     "/dev/motor0", /* ANYKA_PTZ_AXIS_PAN */
@@ -114,16 +116,6 @@ int anyka_ptz_move_relative(AnykaPtzAxis axis, int delta_steps) {
         return -1;
     }
 
-    if (delta_steps > ANYKA_PTZ_MAX_STEPS_PER_MOVE) {
-        fprintf(stderr, "anyka_ptz: clamping requested delta %d to max +%d\n", delta_steps,
-                ANYKA_PTZ_MAX_STEPS_PER_MOVE);
-        delta_steps = ANYKA_PTZ_MAX_STEPS_PER_MOVE;
-    } else if (delta_steps < -ANYKA_PTZ_MAX_STEPS_PER_MOVE) {
-        fprintf(stderr, "anyka_ptz: clamping requested delta %d to max -%d\n", delta_steps,
-                ANYKA_PTZ_MAX_STEPS_PER_MOVE);
-        delta_steps = -ANYKA_PTZ_MAX_STEPS_PER_MOVE;
-    }
-
     int current_steps;
     if (anyka_ptz_read_position(axis, &current_steps) != 0) {
         fprintf(stderr, "anyka_ptz: move_relative(axis=%d) aborted - could not read "
@@ -141,6 +133,38 @@ int anyka_ptz_move_relative(AnykaPtzAxis axis, int delta_steps) {
     int32_t target = (int32_t)(current_steps + delta_steps);
     fprintf(stderr, "anyka_ptz: axis=%d current=%d delta=%d target=%d\n", axis, current_steps,
             delta_steps, target);
+
+    if (ioctl(g_fd[axis], PTZ_IOCTL_MOVE, &target) != 0) {
+        fprintf(stderr, "anyka_ptz: MOVE ioctl failed on axis=%d: %s\n", axis, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+int anyka_ptz_move_continuous(AnykaPtzAxis axis, int direction) {
+    if (g_fd[axis] < 0) {
+        fprintf(stderr, "anyka_ptz: move_continuous(axis=%d) - not initialized\n", axis);
+        return -1;
+    }
+    if (direction == 0) {
+        return anyka_ptz_stop(axis);
+    }
+
+    int current_steps;
+    if (anyka_ptz_read_position(axis, &current_steps) != 0) {
+        fprintf(stderr, "anyka_ptz: move_continuous(axis=%d) aborted - could not read "
+                        "current position first\n", axis);
+        return -1;
+    }
+
+    anyka_ptz_stop(axis); /* same reasoning as move_relative */
+
+    int32_t target = (int32_t)(current_steps +
+                                (direction > 0 ? ANYKA_PTZ_CONTINUOUS_TARGET_STEPS
+                                               : -ANYKA_PTZ_CONTINUOUS_TARGET_STEPS));
+    fprintf(stderr, "anyka_ptz: axis=%d continuous direction=%d current=%d target=%d "
+                    "(caller must send stop)\n",
+            axis, direction, current_steps, target);
 
     if (ioctl(g_fd[axis], PTZ_IOCTL_MOVE, &target) != 0) {
         fprintf(stderr, "anyka_ptz: MOVE ioctl failed on axis=%d: %s\n", axis, strerror(errno));

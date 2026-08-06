@@ -185,19 +185,12 @@ static int handle_ptz_get_configurations(char *out, size_t out_size) {
 }
 
 /* Real ONVIF ContinuousMove takes a Velocity{PanTilt{x,y}} and is meant to
- * keep moving until a Stop call or the operation's own Timeout elapses.
- * This project's anyka_ptz.c deliberately does NOT support open-ended
- * continuous motion (see its header comment - every move is a small,
- * bounded, immediately-self-contained nudge) because these servos have no
- * physical safety stops and no confirmed software/kernel range clamp
- * exists. So this handler maps ContinuousMove to a SINGLE small bounded
- * nudge in the sign direction of the requested pan/tilt velocity, not a
- * sustained motion - a deliberate, documented deviation from the ONVIF
- * spec in favor of not being able to drive a motor into a hard limit from
- * a single client request. A client wanting to move further must send
- * ContinuousMove repeatedly (e.g. holding a joystick button, which most
- * ONVIF clients do naturally by resending it), giving a human operator a
- * chance to see the result and release before it goes too far. */
+ * keep moving until a Stop call or the operation's own Timeout elapses -
+ * this is exactly what anyka_ptz_move_continuous does (drive toward a
+ * far-away target in the requested direction, relying on the client's
+ * own Stop call - e.g. on PTZ-button release - to actually halt it). No
+ * cap is applied (removed 2026-08-06 per explicit user request - the
+ * caller/operator is responsible for not holding a direction too long). */
 static int handle_ptz_continuous_move(const char *body, size_t body_len, char *out,
                                        size_t out_size) {
     double pan_v = 0.0, tilt_v = 0.0;
@@ -209,16 +202,14 @@ static int handle_ptz_continuous_move(const char *body, size_t body_len, char *o
         if (y) tilt_v = atof(y + 4);
     }
 
-    /* Sign only - magnitude of the requested velocity is intentionally
-     * ignored, see comment above. */
-    int pan_delta = (pan_v > 0.0) ? 10 : (pan_v < 0.0) ? -10 : 0;
-    int tilt_delta = (tilt_v > 0.0) ? 10 : (tilt_v < 0.0) ? -10 : 0;
+    int pan_dir = (pan_v > 0.0) ? 1 : (pan_v < 0.0) ? -1 : 0;
+    int tilt_dir = (tilt_v > 0.0) ? 1 : (tilt_v < 0.0) ? -1 : 0;
 
-    if (pan_delta != 0) {
-        anyka_ptz_move_relative(ANYKA_PTZ_AXIS_PAN, pan_delta);
+    if (pan_dir != 0) {
+        anyka_ptz_move_continuous(ANYKA_PTZ_AXIS_PAN, pan_dir);
     }
-    if (tilt_delta != 0) {
-        anyka_ptz_move_relative(ANYKA_PTZ_AXIS_TILT, tilt_delta);
+    if (tilt_dir != 0) {
+        anyka_ptz_move_continuous(ANYKA_PTZ_AXIS_TILT, tilt_dir);
     }
 
     return snprintf(
