@@ -43,8 +43,36 @@ since the user was away and unable to answer in real time.
   the operations a basic client needs. Verified end-to-end on real
   hardware (WS-Discovery round-trip + all SOAP operations tested via
   curl/a raw multicast probe, zero errors). See `src/onvif_server.h` for
-  the exact operation list and the PTZ ContinuousMove safety deviation
-  (single bounded nudge instead of sustained motion - see below).
+  the exact operation list.
+
+- **Frigate ONVIF init failure - FIXED (2026-08-06).** Frigate reported
+  "ONVIF initialization failed" and showed no PTZ buttons against the
+  ONVIF layer above. Root-caused two real bugs by combining a Ghidra
+  decompile of `anyka_ipc`'s own (proven Frigate-working) SOAP responses
+  with a genuine schema-validating client test (`onvif-zeep`, same
+  library family Frigate uses - see `test/onvif_compliance_test.py` and
+  `docs/onvif_compliance_testing.md`): `GetProfiles` never embedded a
+  `PTZConfiguration` (so a client checking for PTZ support on the
+  profile saw none), and `GetConfigurationOptions`/`GetNodes`/`GetNode`
+  were entirely unimplemented (real clients call these during PTZ init).
+  Both fixed; also found and fixed a subtler bug the schema-validating
+  test alone caught - see `docs/onvif_compliance_testing.md`'s "Lesson"
+  for the full story (a real ONVIF schema element name that looks like a
+  typo but isn't). All 12 steps of a full Frigate-style PTZ init sequence
+  now pass against the live server with zero schema errors. **Not yet
+  re-confirmed against Frigate itself** (user was away) - confidence
+  comes from the schema-validating client test being the same library
+  family, not a live Frigate re-test.
+
+- **PTZ clamp removed, real ContinuousMove semantics** - DONE (2026-08-06)
+  per explicit user request ("you can turn off clamping"). The hard
+  step-count cap on `anyka_ptz_move_relative` is gone (caller's own
+  responsibility now). Added `anyka_ptz_move_continuous` for real ONVIF
+  ContinuousMove semantics (drive toward a far target until the client's
+  own Stop call halts it, matching press-and-hold PTZ button behavior)
+  - previously mapped to a single tiny nudge regardless of how long a
+  button was held, which likely felt non-functional even before the
+  Frigate init bug above was found.
 
 - **PTZ motor control - read-only research completed further, plus a live
   MOVE test** - PARTIALLY DONE (2026-08-06). Added `src/anyka_ptz.c`/`.h`
