@@ -26,7 +26,12 @@
  * ~9 characters) - the font renders wider per character than assumed;
  * widened with margin to spare rather than measuring exactly. */
 #define OSD_RECT_WIDTH 520
-#define OSD_RECT_HEIGHT 28
+/* 28 (first working attempt) was confirmed clipped at the bottom on real
+ * hardware - the font's actual rendered glyph height (descenders/line
+ * height) needs more room than a naive ~1.75x the 16px font size
+ * suggested, matching the same "generous margin, verify visually,
+ * widen again if needed" pattern already used for OSD_RECT_WIDTH above. */
+#define OSD_RECT_HEIGHT 44
 
 static int g_osd_ready = 0;
 static int g_clock_active = 0;

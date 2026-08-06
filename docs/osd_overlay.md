@@ -85,11 +85,13 @@ at 1 call/second.
 - Font: `/usr/local/ak_font_16.bin` at size 16 - confirmed present on
   this exact device, matches the real firmware's own `sub_osd_size=16`
   config value.
-- Region: top-left corner (8,8 margin), 520x28px - wide enough for the
-  full `YYYY-MM-DD HH:MM:SS` string with no clipping (a first attempt
-  at 240px clipped after ~9 characters; the font renders wider per
-  character than assumed - widened with margin to spare rather than
-  measuring exactly).
+- Region: top-left corner (8,8 margin), 520x44px - wide/tall enough for
+  the full `YYYY-MM-DD HH:MM:SS` string with no clipping. Both dimensions
+  needed real-hardware iteration rather than measuring exactly: width
+  started at 240px (clipped after ~9 characters, the font renders wider
+  per character than assumed) then 460px (seconds field still clipped)
+  before landing on 520px; height started at 28px (~1.75x the 16px font
+  size, clipped at the bottom) before landing on 44px.
 - Redrawn once per second from a dedicated thread, started after
   `anyka_capture_init` (needs the VI channel already configured -
   `ak_osd_ex_get_max_rect` depends on `ak_vi_get_chn_attr`).

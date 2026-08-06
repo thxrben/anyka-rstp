@@ -124,6 +124,43 @@ static void sync_clock_from_ntp(const char *ntp_server) {
     }
 }
 
+/* Re-syncs periodically, not just once at startup - per explicit user
+ * request: cheap embedded RTC-less clocks (or even the local software
+ * clock drifting without any hardware RTC backing it at all, this
+ * device's actual situation) can be quite unstable over hours of
+ * uptime, unlike a normal PC's clock. An hour is frequent enough to
+ * keep drift visually/practically irrelevant for OSD timestamps and
+ * ONVIF GetSystemDateAndTime without needlessly hammering the NTP
+ * server. */
+#define NTP_RESYNC_INTERVAL_SEC 3600
+
+static char g_ntp_server[ANYKA_CONFIG_FIELD_SIZE];
+
+static void *ntp_sync_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        sync_clock_from_ntp(g_ntp_server);
+        struct timespec ts = {NTP_RESYNC_INTERVAL_SEC, 0};
+        nanosleep(&ts, NULL);
+    }
+    return NULL; /* unreachable */
+}
+
+static void start_ntp_sync(const char *ntp_server) {
+    if (ntp_server[0] == '\0') {
+        fprintf(stderr, "anyka-rtsp-poc: no NTP_SERVER configured, clock not synced "
+                        "(see device_config.env)\n");
+        return;
+    }
+    snprintf(g_ntp_server, sizeof(g_ntp_server), "%s", ntp_server);
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, ntp_sync_thread, NULL) != 0) {
+        fprintf(stderr, "anyka-rtsp-poc: failed to create NTP sync thread\n");
+        return;
+    }
+    pthread_detach(tid);
+}
+
 int main(int argc, char **argv) {
     AnykaCaptureConfig cfg = {
         .width = DEFAULT_WIDTH,
@@ -165,7 +202,7 @@ int main(int argc, char **argv) {
      * file is not an error, just means those features stay disabled. */
     AnykaDeviceConfig device_cfg;
     anyka_config_load(&device_cfg);
-    sync_clock_from_ntp(device_cfg.ntp_server);
+    start_ntp_sync(device_cfg.ntp_server);
 
     struct timeval now;
     gettimeofday(&now, NULL);

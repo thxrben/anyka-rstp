@@ -59,21 +59,33 @@ setup still works exactly as before.
 
 ## NTP sync
 
-If `NTP_SERVER` is set, `main.c` shells out to the on-device busybox
-`ntpd`'s one-shot query-and-set mode (`ntpd -q -n -p <server>`,
-confirmed present at `/usr/sbin/ntpd`) once at startup, before other
-init. Non-fatal if it fails (wrong server, unreachable, etc.) - video/
+If `NTP_SERVER` is set, `main.c` runs a dedicated background thread that
+shells out to the on-device busybox `ntpd`'s one-shot query-and-set mode
+(`ntpd -q -n -p <server>`, confirmed present at `/usr/sbin/ntpd`)
+immediately at startup, then again **every hour** (`NTP_RESYNC_INTERVAL_SEC`
+in `main.c`) for as long as the process runs - per explicit user request,
+since this device's clock isn't just "unset at boot" but can drift
+noticeably over hours of uptime with no RTC backing it at all. Non-fatal
+if any individual sync fails (wrong server, unreachable, etc.) - video/
 audio/etc. all work regardless, only displayed/logged timestamps (the
-OSD overlay, RTSP/ONVIF logs) would be wrong. Real fix for the
-no-RTC-battery clock problem (`docs/osd_overlay.md`'s "Known limitation"
-section) - previously worked around with a manual `date -s` over telnet
-at deploy time, which obviously doesn't survive a reboot on its own.
+OSD overlay, RTSP/ONVIF logs) would be stale until the next successful
+sync. Real fix for the no-RTC-battery clock problem
+(`docs/osd_overlay.md`'s "Known limitation" section) - previously worked
+around with a manual `date -s` over telnet at deploy time, which
+obviously doesn't survive a reboot (or drift) on its own.
 
 The server hostname/IP is validated against a plain
 alnum/`.`/`-`/`:`-only character set before being used in a shell
 command (`system()`) - `NTP_SERVER` comes from a config file that's
 locally/physically controlled rather than network-facing input, but
 this is still cheap, sensible defense-in-depth.
+
+**Diagnostic note**: don't use `ping` to pre-check NTP server
+reachability from the camera - a real NTP server can (and, in this
+project's own testing, did) have ICMP disabled entirely while still
+answering NTP requests on UDP/123 normally. Test the actual sync
+(`ntpd -q -n -p <server>`, or just deploy and check `/tmp/ntpd_sync.log`)
+instead of trusting a failed ping as proof of unreachability.
 
 ## ONVIF authentication (WS-Security UsernameToken)
 
