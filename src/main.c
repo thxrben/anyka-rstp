@@ -4,10 +4,15 @@
  * hardware H.264 encoder, and SmolRTSP for the RTSP/RTP protocol layer.
  *
  * DELIBERATE POC SCOPE (see README.md):
- *  - Runs ALONGSIDE the existing (patched) anyka_ipc, on a different port
- *    (default 8554) - does not touch anyka_ipc, does not feed the hardware
- *    watchdog itself (anyka_ipc's own wdt_thread keeps doing that). This
- *    means a crash here can't brick anything or trigger the 15s hw reset.
+ *  - Designed to run ALONGSIDE the existing (patched) anyka_ipc (different
+ *    port, default 8554) without touching it - but per explicit user
+ *    direction (2026-08-06) this project is now the sole application
+ *    actually run on this specific device; anyka_ipc is deliberately not
+ *    started. The hardware watchdog (normally fed by anyka_ipc's own
+ *    wdt_thread) is therefore not being fed by anything - confirmed
+ *    non-fatal on this device (memory `phase-6-network-investigation.md`:
+ *    the HW watchdog was found NOT enabled by default), but revisit this
+ *    if that config ever changes.
  *  - Multiple simultaneous clients (2026-08-06): each accepted connection
  *    runs in its own detached thread (client_thread_main below); a single
  *    shared producer thread (media_broadcast.c) pulls frames from the SDK
@@ -18,6 +23,7 @@
  */
 #include "anyka_audio.h"
 #include "anyka_capture.h"
+#include "anyka_osd.h"
 #include "anyka_ptz.h"
 #include "media_broadcast.h"
 #include "onvif_server.h"
@@ -114,6 +120,16 @@ int main(int argc, char **argv) {
     /* Non-fatal if it fails to start - the camera just stays in whatever
      * mode anyka_capture_init left it in (day, IR-cut in, IR LED off). */
     anyka_capture_start_auto_daynight();
+
+    /* OSD timestamp overlay (2026-08-06) - needs the VI channel already
+     * configured (ak_osd_ex_get_max_rect depends on ak_vi_get_chn_attr),
+     * so must come after anyka_capture_init. Non-fatal if it fails -
+     * video keeps working either way, just without the overlay. */
+    if (anyka_osd_init() == 0) {
+        anyka_osd_start_clock();
+    } else {
+        fprintf(stderr, "anyka-rtsp-poc: OSD init failed, continuing without overlay\n");
+    }
 
     /* Audio capture+encode pipeline (2026-08-06) - consumed by
      * media_broadcast.c's single producer thread (below), not directly by
@@ -224,6 +240,7 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "anyka-rtsp-poc: shutting down\n");
     close(listen_fd);
+    anyka_osd_deinit();
     anyka_ptz_deinit();
     anyka_capture_deinit();
     return 0;

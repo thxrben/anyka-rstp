@@ -56,6 +56,7 @@ add_executable(anyka_rtsp_poc
     src/anyka_capture.c
     src/anyka_audio.c
     src/anyka_ptz.c
+    src/anyka_osd.c
     src/rtsp_session.c
     src/media_broadcast.c
     src/onvif_util.c

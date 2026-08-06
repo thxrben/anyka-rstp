@@ -531,6 +531,84 @@ int ak_mem_dma_vaddr2paddr(void *vaddr, unsigned int *paddr_out);
 int ak_mem_init(unsigned int trace_flag, unsigned int dma_trace_flag);
 
 /* ---------------------------------------------------------------------- *
+ * On-Screen Display / text overlay (libapp_osd_ex.so high-level API,
+ * delegates internally to libmpi_osd.so). Reverse-engineered 2026-08-06
+ * from anyka_ipc's own osd_thread (spawned by ak_app_osd_init) - see
+ * ../docs/osd_overlay.md for the full writeup, including which parts are
+ * confirmed vs. best-effort (draw_str's string encoding in particular -
+ * anyka_ipc's own decompiled code calls its buffer a "wide string" but
+ * the exact encoding wasn't independently confirmed byte-for-byte).
+ *
+ * Key behavior confirmed via decompile: once ak_osd_ex_draw_str is
+ * called, the ISP/VI hardware burns the resulting canvas into every
+ * subsequently captured frame CONTINUOUSLY with no further per-frame
+ * work - callers only need to call draw_str again when the displayed
+ * content actually changes (e.g. once per second for a clock), not once
+ * per video frame.
+ * ---------------------------------------------------------------------- */
+
+/* Sets the font bitmap file + point size used by ak_osd_ex_draw_str.
+ * Must be called once before any other ak_osd_ex_* call. Real on-device
+ * font file confirmed present at /usr/local/ak_font_16.bin. */
+int ak_osd_ex_set_font_file(unsigned int font_size, const char *font_path);
+
+/* Queries the max OSD canvas size for a VI channel. Confirmed from
+ * decompile: internally hard-clamped to 1024px wide for even/main
+ * channels or 640px for odd/sub channels, regardless of actual video
+ * resolution - not a simple passthrough of the channel's real size. */
+int ak_osd_ex_get_max_rect(unsigned int channel, unsigned int *width_out, unsigned int *height_out);
+
+/* Initializes the OSD subsystem globally (zero arguments) - MUST be
+ * called before ak_osd_ex_set_rect (and, transitively, before
+ * ak_osd_ex_draw_str). Confirmed 2026-08-06 via decompile of
+ * ak_osd_create_canvas (libmpi_osd.so): its very first check is a global
+ * init flag written ONLY by ak_osd_init (libmpi_osd.so), which is called
+ * ONLY by this function (libapp_osd_ex.so) - there is no lazy/automatic
+ * init anywhere else. Without calling this first, EVERY ak_osd_ex_set_rect
+ * call fails with status 0x11000000 ("OSD is not init") regardless of
+ * what arguments it's given - this was the real cause of an initial
+ * real-hardware failure in this project, not an argument-count/order
+ * problem as first suspected. ak_osd_ex_set_font_file does NOT depend on
+ * this (only checks file accessibility), so call ordering between the
+ * two doesn't matter, but this must precede any set_rect call. */
+int ak_osd_ex_init(void);
+
+/* Creates/positions OSD region `rect_id` (0-2 per channel - up to 3
+ * simultaneous regions) at screen-space (x,y) with the given (width,
+ * height) - top-left origin. Must be called before ak_osd_ex_draw_str
+ * for that (channel,rect_id) pair, and after ak_osd_ex_init (see above).
+ * anyka_ipc's own clock overlay uses rect_id=1, not 0 - mirrored by this
+ * project for consistency, in case rect_id 0 has different default/
+ * reserved behavior (not independently confirmed either way).
+ *
+ * Exact 6-parameter signature confirmed 2026-08-06 via full decompile
+ * (libapp_osd_ex.so 0x1195c) - an earlier guess had added extra
+ * color/alpha parameters, which turned out to be wrong: this function
+ * takes exactly these 6 args and internally hardcodes color=0/alpha=0
+ * in the 8-word struct it builds for ak_osd_create_canvas, regardless of
+ * caller input - there is no way to set color/alpha through this call at
+ * all. Also note: THIS function's own parameter order is
+ * width-then-height, but it writes them into the downstream struct as
+ * height-then-width - confirmed from disassembly, not guessed. Return
+ * value is ak_osd_create_canvas's status code, forwarded transparently
+ * (0 = success). */
+int ak_osd_ex_set_rect(unsigned int channel, unsigned int rect_id, unsigned int x, unsigned int y,
+                        unsigned int width, unsigned int height);
+
+/* Renders `str` into the region at offset (x,y) WITHIN that region (not
+ * screen-space - screen position comes from ak_osd_ex_set_rect above).
+ * `str`/`len_chars` - anyka_ipc's own decompiled code refers to this
+ * buffer as a "wide string"; treated here as UTF-16LE (2 bytes/char),
+ * which is a correct encoding for the plain-ASCII subset (digits,
+ * ':','-',' ') this project actually draws, whether or not the real
+ * firmware's wider Unicode/multi-byte-locale handling matches exactly -
+ * unconfirmed beyond the ASCII case. Internally ends with
+ * ak_osd_set_region_to_vi (libmpi_osd.so) - the only "push to hardware"
+ * step needed, already included in this call. */
+int ak_osd_ex_draw_str(unsigned int channel, unsigned int rect_id, unsigned int x, unsigned int y,
+                        const void *str, unsigned int len_chars);
+
+/* ---------------------------------------------------------------------- *
  * Common plumbing used across all Anyka SDK libraries.
  * ---------------------------------------------------------------------- */
 int ak_print(int module, int level, const char *fmt, ...);

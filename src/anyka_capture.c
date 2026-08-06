@@ -123,11 +123,70 @@ static int g_is_night = -1; /* -1 = uninitialized, 0 = day, 1 = night */
 static time_t g_last_switch = 0;
 static int g_daynight_active = 0;
 
-/* Pulses the IR-cut dual-coil latching relay. state=0 -> day (filter in,
- * blocks IR), state=1 -> night (filter out, passes IR). Matches the stock
- * firmware's ircut_switch_gpio sequence exactly (decompiled from anyka_ipc
- * addr 0002f814): both LOW, 200ms, A=state, 200ms, B=complement, 200ms,
- * both LOW again. GPIOs must already be exported/configured (see
+#define ANYKA_CFG_INI_PATH "/etc/config/anyka_cfg.ini"
+
+/* Which ircut_switch() state value means "day" is CONFIG-DRIVEN on the
+ * real firmware, not a fixed constant - found 2026-08-06 while
+ * investigating a purple/IR-contaminated daytime tint. Decompiled
+ * set_video_day_night (anyka_ipc 0x35970):
+ *   uVar3 = ((camera:day_ctrl - 1) > 1U) ? 1 : 0   (unsigned comparison,
+ *   so a missing/default day_ctrl of -1 wraps to a huge unsigned value,
+ *   giving uVar3=1 - matches the real firmware's own default behavior)
+ *   day mode calls ircut_switch_gpio(uVar3), night calls
+ *   ircut_switch_gpio(1-uVar3).
+ * This project previously hardcoded day=0/night=1 without ever reading
+ * day_ctrl. Confirmed on this exact device: day_ctrl=3 -> uVar3=1 - the
+ * OPPOSITE polarity from that hardcoded assumption. That means every
+ * previous run of this project was driving the IR-cut relay into the
+ * NIGHT (filter-out, IR-passing) position while believing it was in DAY
+ * mode - a direct, sufficient explanation for the reported tint, no
+ * color-correction feature or ISP tuning gap needed to explain it. */
+static int read_day_ircut_state(void) {
+    int day_ctrl = -1;
+    FILE *f = fopen(ANYKA_CFG_INI_PATH, "r");
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            int value;
+            if (sscanf(line, " day_ctrl = %d", &value) == 1 ||
+                sscanf(line, " day_ctrl=%d", &value) == 1) {
+                day_ctrl = value;
+                break;
+            }
+        }
+        fclose(f);
+    } else {
+        fprintf(stderr, "anyka_capture: could not open %s for day_ctrl, defaulting to -1\n",
+                ANYKA_CFG_INI_PATH);
+    }
+    unsigned int diff = (unsigned int)(day_ctrl - 1);
+    int day_state = (diff > 1U) ? 1 : 0;
+    fprintf(stderr, "anyka_capture: day_ctrl=%d -> resolved day ircut state=%d (night=%d)\n",
+            day_ctrl, day_state, 1 - day_state);
+    return day_state;
+}
+
+/* Resolved once at init via read_day_ircut_state() - see its comment.
+ * ircut_switch(g_day_ircut_state) = day, ircut_switch(1 -
+ * g_day_ircut_state) = night. Defaults to 1 (this device's actual
+ * resolved value) until anyka_capture_init runs, so any use before init
+ * still matches this device rather than the old wrong hardcoded 0. */
+static int g_day_ircut_state = 1;
+
+/* Pulses the IR-cut dual-coil latching relay. `state` here is whatever
+ * value the caller (day/night polarity logic - see day_ctrl_polarity())
+ * has already resolved for the desired mode - this function itself has
+ * no opinion on which value means "day" vs "night".
+ *
+ * Re-verified 2026-08-06 against a fresh, byte-counted decompile of the
+ * real ircut_switch_gpio (0x2f814, exactly THREE 200ms sleeps): this
+ * sequence was already correct - a STAGGERED assertion (pin A alone for
+ * one full 200ms window, THEN pin B joins for a second 200ms window with
+ * A still held, only then both released), not a simultaneous "set both
+ * at once" pulse. No change needed here. The actual root cause under
+ * investigation for the purple/IR-contaminated daytime tint turned out
+ * to be day/night POLARITY (see day_ctrl_polarity() below), not this
+ * sequence. GPIOs must already be exported/configured (see
  * anyka_capture_init) before this is called. */
 static void ircut_switch(int state) {
     char cmd[128];
@@ -204,7 +263,7 @@ static void set_night_mode(void) {
     set_encoder_chroma_mode_locked(0);
     pthread_mutex_unlock(&g_sdk_mutex);
 
-    ircut_switch(1);
+    ircut_switch(1 - g_day_ircut_state);
     ir_led_set(1);
 
     g_is_night = 1;
@@ -215,7 +274,7 @@ static void set_day_mode(void) {
     fprintf(stderr, "anyka_capture: switching to DAY mode\n");
 
     ir_led_set(0);
-    ircut_switch(0);
+    ircut_switch(g_day_ircut_state);
 
     pthread_mutex_lock(&g_sdk_mutex);
     if (ak_vi_switch_mode(ANYKA_VI_DEV, ANYKA_ISP_MODE_DAY) != 0) {
@@ -436,6 +495,12 @@ int anyka_capture_init(const AnykaCaptureConfig *cfg) {
         snprintf(cmd, sizeof(cmd), "echo out > /sys/class/gpio/gpio%d/direction", GPIO_IR_LED); system(cmd);
     }
 
+    /* Resolve real day/night ircut polarity from device config - see
+     * read_day_ircut_state()'s comment. Must happen before the very first
+     * ircut_switch() call below (and before set_day_mode/set_night_mode
+     * can ever run from the day/night thread). */
+    g_day_ircut_state = read_day_ircut_state();
+
     /* Force a known starting state: day position + IR LED off. Needed
      * regardless of whatever a previous run/crash left the GPIOs in (board
      * state persists across our own process restarts - see git history for
@@ -443,7 +508,7 @@ int anyka_capture_init(const AnykaCaptureConfig *cfg) {
      * existed). anyka_capture_start_auto_daynight (called separately, after
      * init) will correct this quickly via a real luminance reading if it's
      * actually dark - this is just a safe, deterministic default. */
-    ircut_switch(0);
+    ircut_switch(g_day_ircut_state);
     ir_led_set(0);
 
     /* Bitrate/QP tuning, 2026-08-06 (second pass) - the previous comment
