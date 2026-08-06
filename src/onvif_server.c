@@ -427,12 +427,15 @@ static int handle_ptz_get_status(char *out, size_t out_size) {
  * ---------------------------------------------------------------------- */
 static int dispatch(const char *body, size_t body_len, char *out, size_t out_size) {
     if (stristr(body, body_len, "ContinuousMove")) {
+        fprintf(stderr, "onvif: -> ContinuousMove\n");
         return handle_ptz_continuous_move(body, body_len, out, out_size);
     }
     if (stristr(body, body_len, "GetStatus")) {
+        fprintf(stderr, "onvif: -> GetStatus\n");
         return handle_ptz_get_status(out, out_size);
     }
     if (stristr(body, body_len, "Stop")) {
+        fprintf(stderr, "onvif: -> Stop\n");
         return handle_ptz_stop(out, out_size);
     }
     /* "GetNodes" checked before "GetNode" - the latter is a substring of
@@ -442,32 +445,49 @@ static int dispatch(const char *body, size_t body_len, char *out, size_t out_siz
      * by inspection) neither is currently a substring of the other -
      * keeps this robust if either name ever changes. */
     if (stristr(body, body_len, "GetNodes")) {
+        fprintf(stderr, "onvif: -> GetNodes\n");
         return handle_ptz_get_nodes(false, out, out_size);
     }
     if (stristr(body, body_len, "GetNode")) {
+        fprintf(stderr, "onvif: -> GetNode\n");
         return handle_ptz_get_nodes(true, out, out_size);
     }
     if (stristr(body, body_len, "GetConfigurationOptions")) {
+        fprintf(stderr, "onvif: -> GetConfigurationOptions\n");
         return handle_ptz_get_configuration_options(out, out_size);
     }
     if (stristr(body, body_len, "GetConfigurations")) {
+        fprintf(stderr, "onvif: -> GetConfigurations\n");
         return handle_ptz_get_configurations(out, out_size);
     }
     if (stristr(body, body_len, "GetStreamUri")) {
+        fprintf(stderr, "onvif: -> GetStreamUri\n");
         return handle_get_stream_uri(out, out_size);
     }
     if (stristr(body, body_len, "GetProfiles")) {
+        fprintf(stderr, "onvif: -> GetProfiles\n");
         return handle_get_profiles(out, out_size);
     }
     if (stristr(body, body_len, "GetCapabilities")) {
+        fprintf(stderr, "onvif: -> GetCapabilities\n");
         return handle_get_capabilities(out, out_size);
     }
     if (stristr(body, body_len, "GetSystemDateAndTime")) {
+        fprintf(stderr, "onvif: -> GetSystemDateAndTime\n");
         return handle_get_system_date_and_time(out, out_size);
     }
     if (stristr(body, body_len, "GetDeviceInformation")) {
+        fprintf(stderr, "onvif: -> GetDeviceInformation\n");
         return handle_get_device_information(out, out_size);
     }
+    /* Unmatched - log a chunk of the raw body so an operation this
+     * server doesn't recognize (rather than one it mishandles) can
+     * actually be diagnosed from the log, not just inferred from client
+     * behavior. Rate-limited-ish by nature (ONVIF control traffic is
+     * low-frequency), no counter needed. */
+    fprintf(stderr, "onvif: UNMATCHED operation, body[0..%zu]: %.*s\n",
+            body_len < 300 ? body_len : (size_t)300, (int)(body_len < 300 ? body_len : 300),
+            body);
     return soap_fault(out, out_size, "Unsupported operation");
 }
 
@@ -593,10 +613,14 @@ static void *onvif_server_thread(void *arg) {
             g_local_ip, g_http_port);
 
     for (;;) {
-        int client_fd = accept(listen_fd, NULL, NULL);
+        struct sockaddr_in client_addr;
+        socklen_t client_len = sizeof(client_addr);
+        int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
         if (client_fd < 0) {
             continue;
         }
+        fprintf(stderr, "onvif: connection from %s:%d\n", inet_ntoa(client_addr.sin_addr),
+                ntohs(client_addr.sin_port));
         int nodelay = 1;
         setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         handle_http_connection(client_fd);
