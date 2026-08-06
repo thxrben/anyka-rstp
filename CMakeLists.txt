@@ -91,3 +91,14 @@ target_link_options(anyka_rtsp_poc PRIVATE
     # ("referenced by DSO") - use the shared libgcc instead.
     "-shared-libgcc"
 )
+
+# ---------------------------------------------------------------------------
+# Standalone PTZ diagnostic/test tool - deliberately separate from the main
+# server binary (see src/ptz_test.c, src/anyka_ptz.c/.h). Pure libc + Linux
+# ioctl on /dev/motorN, no Anyka SDK libraries or SmolRTSP needed.
+# ---------------------------------------------------------------------------
+add_executable(ptz_test
+    src/ptz_test.c
+    src/anyka_ptz.c
+)
+target_include_directories(ptz_test PRIVATE src)
