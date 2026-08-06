@@ -55,8 +55,12 @@ add_executable(anyka_rtsp_poc
     src/main.c
     src/anyka_capture.c
     src/anyka_audio.c
+    src/anyka_ptz.c
     src/rtsp_session.c
     src/media_broadcast.c
+    src/onvif_util.c
+    src/onvif_server.c
+    src/ws_discovery.c
 )
 target_include_directories(anyka_rtsp_poc PRIVATE src)
 target_link_directories(anyka_rtsp_poc PRIVATE "${ANYKA_LIBS_DIR}")

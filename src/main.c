@@ -18,8 +18,11 @@
  */
 #include "anyka_audio.h"
 #include "anyka_capture.h"
+#include "anyka_ptz.h"
 #include "media_broadcast.h"
+#include "onvif_server.h"
 #include "rtsp_session.h"
+#include "ws_discovery.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -34,6 +37,7 @@
 #include <unistd.h>
 
 #define DEFAULT_PORT 8554
+#define DEFAULT_ONVIF_PORT 8080
 #define DEFAULT_WIDTH 1280
 #define DEFAULT_HEIGHT 720
 #define DEFAULT_FPS 15
@@ -68,10 +72,13 @@ int main(int argc, char **argv) {
         .bitrate_bps = DEFAULT_BITRATE,
     };
     int port = DEFAULT_PORT;
+    int onvif_port = DEFAULT_ONVIF_PORT;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--onvif-port") == 0 && i + 1 < argc) {
+            onvif_port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
             cfg.width = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
@@ -82,7 +89,8 @@ int main(int argc, char **argv) {
             cfg.bitrate_bps = atoi(argv[++i]);
         } else {
             fprintf(stderr,
-                    "Usage: %s [--port N] [--width N] [--height N] [--fps N] [--bitrate N]\n",
+                    "Usage: %s [--port N] [--onvif-port N] [--width N] [--height N] "
+                    "[--fps N] [--bitrate N]\n",
                     argv[0]);
             return 1;
         }
@@ -124,6 +132,25 @@ int main(int argc, char **argv) {
         fprintf(stderr, "anyka-rtsp-poc: media broadcast thread failed to start, aborting\n");
         anyka_capture_deinit();
         return 1;
+    }
+
+    /* PTZ (2026-08-06) - opens /dev/motor0/1 only, does not send the INIT
+     * ioctl itself (see anyka_ptz.c). Non-fatal if it fails (e.g. the
+     * devices are busy/exclusively held elsewhere) - PTZ just won't work,
+     * video/audio are unaffected. */
+    if (anyka_ptz_init() != 0) {
+        fprintf(stderr, "anyka-rtsp-poc: PTZ init failed, continuing without PTZ\n");
+    }
+
+    /* Minimal ONVIF layer (2026-08-06) - WS-Discovery so NVRs can find this
+     * camera, plus a small SOAP service (device info, media/stream URI,
+     * PTZ) on onvif_port. See onvif_server.c's header comment for exactly
+     * what's implemented - this is intentionally not spec-complete.
+     * Non-fatal if either fails to start (falls back to RTSP-only, same
+     * as today). */
+    ws_discovery_start(onvif_port);
+    if (onvif_server_start(onvif_port, port) != 0) {
+        fprintf(stderr, "anyka-rtsp-poc: ONVIF server failed to start, continuing without it\n");
     }
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -197,6 +224,7 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "anyka-rtsp-poc: shutting down\n");
     close(listen_fd);
+    anyka_ptz_deinit();
     anyka_capture_deinit();
     return 0;
 }
