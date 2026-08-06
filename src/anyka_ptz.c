@@ -46,7 +46,27 @@ static const char *PTZ_DEV_PATH[2] = {
     "/dev/motor1", /* ANYKA_PTZ_AXIS_TILT */
 };
 
+/* Pan is physically wired backwards relative to what a "positive
+ * direction"/"positive delta" naively means - confirmed by the user on
+ * real hardware (left/right felt inverted through ONVIF ContinuousMove).
+ * Flipped here, once, at the hardware-abstraction boundary, so every
+ * caller (ONVIF, ptz_test, any future RelativeMove) gets consistent,
+ * physically-correct behavior without needing to know about this wiring
+ * quirk itself. Tilt was not reported as inverted - left at 1. */
+static const int AXIS_SIGN[2] = {
+    -1, /* ANYKA_PTZ_AXIS_PAN */
+    1,  /* ANYKA_PTZ_AXIS_TILT */
+};
+
 static int g_fd[2] = {-1, -1};
+
+/* Tracks the direction a continuous move is currently driving toward per
+ * axis (-1/0/+1), so a repeated ContinuousMove call in the SAME direction
+ * doesn't stop-and-restart an already-in-flight move - see
+ * anyka_ptz_move_continuous's comment for why that caused visible
+ * wobble/jitter with clients (e.g. Frigate) that resend ContinuousMove
+ * repeatedly during a single held button-press rather than once. */
+static int g_continuous_direction[2] = {0, 0};
 
 int anyka_ptz_init(void) {
     for (int i = 0; i < 2; i++) {
@@ -102,6 +122,7 @@ int anyka_ptz_stop(AnykaPtzAxis axis) {
         fprintf(stderr, "anyka_ptz: stop(axis=%d) - not initialized\n", axis);
         return -1;
     }
+    g_continuous_direction[axis] = 0;
     if (ioctl(g_fd[axis], PTZ_IOCTL_STOP, NULL) != 0) {
         fprintf(stderr, "anyka_ptz: STOP ioctl failed on axis=%d: %s\n", axis,
                 strerror(errno));
@@ -115,6 +136,8 @@ int anyka_ptz_move_relative(AnykaPtzAxis axis, int delta_steps) {
         fprintf(stderr, "anyka_ptz: move_relative(axis=%d) - not initialized\n", axis);
         return -1;
     }
+
+    delta_steps *= AXIS_SIGN[axis];
 
     int current_steps;
     if (anyka_ptz_read_position(axis, &current_steps) != 0) {
@@ -149,6 +172,18 @@ int anyka_ptz_move_continuous(AnykaPtzAxis axis, int direction) {
     if (direction == 0) {
         return anyka_ptz_stop(axis);
     }
+    direction *= AXIS_SIGN[axis];
+
+    /* If we're already driving this axis in the requested direction,
+     * don't stop-and-restart - just let the in-flight move continue.
+     * Clients (e.g. Frigate) commonly resend ContinuousMove repeatedly
+     * during a single held button-press rather than sending it once and
+     * waiting for Stop - unconditionally stopping and re-issuing MOVE on
+     * every one of those repeats was visibly interrupting/restarting the
+     * motor each time, causing wobble/jitter instead of smooth motion. */
+    if (g_continuous_direction[axis] == direction) {
+        return 0;
+    }
 
     int current_steps;
     if (anyka_ptz_read_position(axis, &current_steps) != 0) {
@@ -157,7 +192,10 @@ int anyka_ptz_move_continuous(AnykaPtzAxis axis, int direction) {
         return -1;
     }
 
-    anyka_ptz_stop(axis); /* same reasoning as move_relative */
+    anyka_ptz_stop(axis); /* same reasoning as move_relative; also resets
+                           * g_continuous_direction[axis], reset back to
+                           * `direction` right after since we ARE about to
+                           * move again, unlike a real full stop */
 
     int32_t target = (int32_t)(current_steps +
                                 (direction > 0 ? ANYKA_PTZ_CONTINUOUS_TARGET_STEPS
@@ -170,6 +208,7 @@ int anyka_ptz_move_continuous(AnykaPtzAxis axis, int direction) {
         fprintf(stderr, "anyka_ptz: MOVE ioctl failed on axis=%d: %s\n", axis, strerror(errno));
         return -1;
     }
+    g_continuous_direction[axis] = direction;
     return 0;
 }
 

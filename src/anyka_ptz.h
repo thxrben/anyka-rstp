@@ -34,22 +34,30 @@ int anyka_ptz_init(void);
  * Returns 0 on success with *steps_out set, -1 on failure. */
 int anyka_ptz_read_position(AnykaPtzAxis axis, int *steps_out);
 
-/* Moves `axis` by `delta_steps` relative to a position read FRESH at the
- * start of this call (never trusts a caller's/caller's own stale idea of
- * "current position" - so a wrong assumption can't silently compound
- * across repeated calls). No cap on `delta_steps` - caller's
- * responsibility (see SAFETY note above). Issues STOP first if the motor
- * reports itself as already moving (matches the real firmware's own
+/* Moves `axis` by `delta_steps` (positive = physically correct
+ * "positive" direction per-axis, e.g. pan right - see anyka_ptz.c's
+ * AXIS_SIGN comment for the pan-is-wired-backwards correction applied
+ * internally) relative to a position read FRESH at the start of this
+ * call (never trusts a caller's/caller's own stale idea of "current
+ * position" - so a wrong assumption can't silently compound across
+ * repeated calls). No cap on `delta_steps` - caller's responsibility
+ * (see SAFETY note above). Issues STOP first if the motor reports itself
+ * as already moving (matches the real firmware's own
  * platform_ptz_issue_move behavior). Returns 0 on success, -1 on
  * failure. */
 int anyka_ptz_move_relative(AnykaPtzAxis axis, int delta_steps);
 
 /* ONVIF ContinuousMove semantics: drives `axis` toward a far-away target
- * in the given direction (+1, -1, or 0 to just stop) and keeps going
- * until anyka_ptz_stop is called - unlike anyka_ptz_move_relative, this
- * is NOT a single bounded nudge, it's meant for "move while a button is
- * held, stop on release" callers (e.g. an ONVIF PTZ client). Returns 0
- * on success, -1 on failure. */
+ * in the given direction (+1, -1, or 0 to just stop; physically-correct
+ * direction per axis, see anyka_ptz_move_relative's comment) and keeps
+ * going until anyka_ptz_stop is called - unlike anyka_ptz_move_relative,
+ * this is NOT a single bounded nudge, it's meant for "move while a
+ * button is held, stop on release" callers (e.g. an ONVIF PTZ client).
+ * A repeated call with the SAME direction as an already-in-flight move
+ * is a cheap no-op (does not stop-and-restart the motor) - real clients
+ * commonly resend ContinuousMove periodically during one held
+ * button-press, and restarting the motor on every resend caused visible
+ * wobble. Returns 0 on success, -1 on failure. */
 int anyka_ptz_move_continuous(AnykaPtzAxis axis, int direction);
 
 /* Immediately issues the STOP ioctl (0x40046d42). Safe to call any time,
