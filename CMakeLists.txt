@@ -57,10 +57,12 @@ add_executable(anyka_rtsp_poc
     src/anyka_audio.c
     src/anyka_ptz.c
     src/anyka_osd.c
+    src/anyka_config.c
     src/rtsp_session.c
     src/media_broadcast.c
     src/onvif_util.c
     src/onvif_server.c
+    src/onvif_auth.c
     src/ws_discovery.c
 )
 target_include_directories(anyka_rtsp_poc PRIVATE src)

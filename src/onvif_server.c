@@ -1,5 +1,6 @@
 #include "onvif_server.h"
 #include "anyka_ptz.h"
+#include "onvif_auth.h"
 #include "onvif_util.h"
 
 #include <arpa/inet.h>
@@ -179,6 +180,21 @@ static int soap_fault(char *out, size_t out_size, const char *reason) {
         "<soap:Reason><soap:Text xml:lang=\"en\">%s</soap:Text></soap:Reason>"
         "</soap:Fault></soap:Body></soap:Envelope>",
         reason);
+}
+
+/* Sender-fault variant (client's fault, not ours) with the ONVIF-standard
+ * ter:NotAuthorized subcode - used when onvif_auth_check rejects a
+ * request. Paired with HTTP 401 at the call site. */
+static int soap_auth_fault(char *out, size_t out_size) {
+    return snprintf(
+        out, out_size,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<soap:Envelope " SOAP_NS_DECLS ">"
+        "<soap:Body><soap:Fault>"
+        "<soap:Code><soap:Value>soap:Sender</soap:Value>"
+        "<soap:Subcode><soap:Value>ter:NotAuthorized</soap:Value></soap:Subcode></soap:Code>"
+        "<soap:Reason><soap:Text xml:lang=\"en\">Sender not authorized</soap:Text></soap:Reason>"
+        "</soap:Fault></soap:Body></soap:Envelope>");
 }
 
 static int handle_get_device_information(char *out, size_t out_size) {
@@ -550,7 +566,14 @@ static void handle_http_connection(int fd) {
     size_t actual_body_len = len - header_len;
 
     static char resp_body[RESPONSE_BUF_SIZE];
-    int body_len = dispatch(body, actual_body_len, resp_body, sizeof(resp_body));
+    const char *http_status = "200 OK";
+    int body_len;
+    if (!onvif_auth_check(body, actual_body_len)) {
+        http_status = "401 Unauthorized";
+        body_len = soap_auth_fault(resp_body, sizeof(resp_body));
+    } else {
+        body_len = dispatch(body, actual_body_len, resp_body, sizeof(resp_body));
+    }
     if (body_len < 0) {
         body_len = 0;
     }
@@ -558,13 +581,13 @@ static void handle_http_connection(int fd) {
     static char resp_buf[RESPONSE_BUF_SIZE + 256];
     int resp_len = snprintf(
         resp_buf, sizeof(resp_buf),
-        "HTTP/1.1 200 OK\r\n"
+        "HTTP/1.1 %s\r\n"
         "Content-Type: application/soap+xml; charset=utf-8\r\n"
         "Content-Length: %d\r\n"
         "Connection: close\r\n"
         "\r\n"
         "%.*s",
-        body_len, body_len, resp_body);
+        http_status, body_len, body_len, resp_body);
 
     if (resp_len > 0) {
         ssize_t total = 0;
@@ -629,9 +652,11 @@ static void *onvif_server_thread(void *arg) {
     return NULL; /* unreachable */
 }
 
-int onvif_server_start(int http_port, int rtsp_port) {
+int onvif_server_start(int http_port, int rtsp_port, const char *onvif_user,
+                        const char *onvif_password) {
     g_http_port = http_port;
     g_rtsp_port = rtsp_port;
+    onvif_auth_configure(onvif_user, onvif_password);
     if (onvif_get_local_ip(g_local_ip, sizeof(g_local_ip)) != 0) {
         fprintf(stderr, "onvif_server: could not determine local IP, using 0.0.0.0\n");
     }

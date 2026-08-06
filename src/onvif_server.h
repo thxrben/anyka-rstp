@@ -15,8 +15,12 @@
 
 /* Starts the ONVIF HTTP server thread. http_port is what it listens on
  * (also embedded in GetCapabilities' XAddrs fields). rtsp_port is
- * embedded in GetStreamUri's response. Returns 0 on success, -1 on
+ * embedded in GetStreamUri's response. `onvif_user`/`onvif_password`
+ * configure WS-Security UsernameToken auth (see onvif_auth.h) - pass an
+ * empty string for `onvif_user` to leave the server open-access (this
+ * project's original/default behavior). Returns 0 on success, -1 on
  * failure (e.g. couldn't bind). */
-int onvif_server_start(int http_port, int rtsp_port);
+int onvif_server_start(int http_port, int rtsp_port, const char *onvif_user,
+                        const char *onvif_password);
 
 #endif /* ONVIF_SERVER_H */

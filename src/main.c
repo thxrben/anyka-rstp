@@ -23,6 +23,7 @@
  */
 #include "anyka_audio.h"
 #include "anyka_capture.h"
+#include "anyka_config.h"
 #include "anyka_osd.h"
 #include "anyka_ptz.h"
 #include "media_broadcast.h"
@@ -70,6 +71,59 @@ static void *client_thread_main(void *arg_ptr) {
     return NULL;
 }
 
+/* Only allows characters that make sense in a hostname/IP (alnum, '.',
+ * '-', ':' for a literal IPv6 address) - `ntp_server` ultimately comes
+ * from a config file on the SD card, which is locally/physically
+ * controlled rather than network-facing input, but this is still built
+ * into a shell command below (system()), so reject anything that isn't
+ * plainly a hostname/address rather than trust it blindly. */
+static int looks_like_safe_host(const char *s) {
+    if (*s == '\0') {
+        return 0;
+    }
+    for (const char *p = s; *p; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+              *p == '.' || *p == '-' || *p == ':')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Camera has no RTC battery - clock resets to 1980-01-01 every boot
+ * (matters for OSD timestamps, RTSP/log timestamps, and ONVIF
+ * GetSystemDateAndTime). Shells out to the on-device busybox ntpd's
+ * one-shot query-and-set mode (`-q -p <server>`, confirmed present at
+ * /usr/sbin/ntpd) rather than implementing an NTP client ourselves -
+ * simpler and this project already shells out for GPIO control
+ * (anyka_capture.c), same established pattern. Non-fatal if it fails or
+ * NTP_SERVER isn't configured - video/audio/etc. all work regardless,
+ * only the displayed/logged timestamps would be wrong. */
+static void sync_clock_from_ntp(const char *ntp_server) {
+    if (ntp_server[0] == '\0') {
+        fprintf(stderr, "anyka-rtsp-poc: no NTP_SERVER configured, clock not synced "
+                        "(see device_config.env)\n");
+        return;
+    }
+    if (!looks_like_safe_host(ntp_server)) {
+        fprintf(stderr, "anyka-rtsp-poc: NTP_SERVER '%s' contains unexpected characters, "
+                        "refusing to use it\n",
+                ntp_server);
+        return;
+    }
+    char cmd[192];
+    snprintf(cmd, sizeof(cmd), "ntpd -q -n -p %s >/tmp/ntpd_sync.log 2>&1", ntp_server);
+    fprintf(stderr, "anyka-rtsp-poc: syncing clock from NTP server %s...\n", ntp_server);
+    int ret = system(cmd);
+    if (ret != 0) {
+        fprintf(stderr, "anyka-rtsp-poc: ntpd sync failed (exit %d), continuing with "
+                        "whatever clock the device already has - see /tmp/ntpd_sync.log\n",
+                ret);
+    } else {
+        fprintf(stderr, "anyka-rtsp-poc: clock synced\n");
+    }
+}
+
 int main(int argc, char **argv) {
     AnykaCaptureConfig cfg = {
         .width = DEFAULT_WIDTH,
@@ -105,6 +159,13 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
     signal(SIGPIPE, SIG_IGN); /* a client disconnecting mid-write must not kill us */
+
+    /* Config file on the SD card (see anyka_config.h) - NTP server and
+     * ONVIF credentials. Loaded before anything else needs it; missing
+     * file is not an error, just means those features stay disabled. */
+    AnykaDeviceConfig device_cfg;
+    anyka_config_load(&device_cfg);
+    sync_clock_from_ntp(device_cfg.ntp_server);
 
     struct timeval now;
     gettimeofday(&now, NULL);
@@ -165,7 +226,8 @@ int main(int argc, char **argv) {
      * Non-fatal if either fails to start (falls back to RTSP-only, same
      * as today). */
     ws_discovery_start(onvif_port);
-    if (onvif_server_start(onvif_port, port) != 0) {
+    if (onvif_server_start(onvif_port, port, device_cfg.onvif_user, device_cfg.onvif_password) !=
+        0) {
         fprintf(stderr, "anyka-rtsp-poc: ONVIF server failed to start, continuing without it\n");
     }
 
