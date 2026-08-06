@@ -10,14 +10,19 @@ in any way, so a crash here can't brick anything.
 
 Confirmed working end to end on real hardware: color H.264 video,
 automatic day/night IR switching, G.711 A-law audio as a second RTP
-track, and up to 4 simultaneous clients.
+track, up to 4 simultaneous clients, and a minimal ONVIF layer
+(WS-Discovery + device/media/PTZ SOAP, see `src/onvif_server.h`).
 
 ## Scope
 
 - TCP-interleaved RTP only (no UDP transport).
-- No ONVIF - plain RTSP only (`ffplay`/VLC/`ffprobe`, not NVR
-  auto-discovery).
-- No PTZ actuation, no 2-way audio talk-back.
+- ONVIF is minimal, not spec-compliant - just enough for a basic
+  client/NVR to discover the camera, get the RTSP URI, and drive PTZ
+  (see `src/onvif_server.h` for exactly what's implemented).
+- PTZ: the ioctl protocol and safety-conservative move API
+  (`src/anyka_ptz.c`) are implemented, but real motor movement is not
+  yet confirmed working - see `docs/ptz_test_findings.md`.
+- No 2-way audio talk-back.
 
 See `BACKLOG.md` for what's deliberately deferred and why, and `docs/`
 for a per-library reference of the Anyka SDK calls this project uses.
@@ -45,6 +50,9 @@ somewhere, and network access for CMake to `FetchContent` SmolRTSP.
    ```sh
    ffplay rtsp://<camera-ip>:8554/video
    ```
+   Or point an ONVIF client/NVR at it - WS-Discovery should find it
+   automatically, or use `http://<camera-ip>:8080/onvif/device_service`
+   directly.
 
 `run_rtsp_poc.sh` bundles/points `LD_LIBRARY_PATH` at toolchain copies of
 `pthread`/`rt`/`dl`/`m` - the camera's own `libuClibc` bundles these
