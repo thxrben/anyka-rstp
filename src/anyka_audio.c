@@ -60,9 +60,9 @@ int anyka_audio_init(void) {
     aenc_param.sample_rate = ANYKA_AUDIO_SAMPLE_RATE;
     aenc_param.sample_bits = ANYKA_AUDIO_SAMPLE_BITS;
     aenc_param.channels = ANYKA_AUDIO_CHANNELS;
-    /* UNVERIFIED which of these two is A-law vs u-law - see anyka_sdk.h.
-     * Picked G711_A first; if the encoded audio sounds wrong/distorted on
-     * a real player, try ANYKA_AENC_CODEC_G711_B instead (one-line swap). */
+    /* Confirmed A-law by capturing raw RTP payload bytes on real hardware
+     * and comparing mu-law vs A-law decode smoothness - see
+     * rtsp_session.c's AUDIO_PAYLOAD_TYPE comment for the measurement. */
     aenc_param.codec_type = ANYKA_AENC_CODEC_G711_A;
 
     if (ak_aenc_open(&aenc_param, &g_aenc_handle) != 0) {

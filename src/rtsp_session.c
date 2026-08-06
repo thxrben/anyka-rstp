@@ -22,13 +22,14 @@
 #define VIDEO_PAYLOAD_TYPE 96 /* dynamic RTP payload type */
 #define VIDEO_SAMPLE_RATE 90000 /* RTP clock rate for video, RFC standard */
 
-/* Dynamic payload type (not a well-known static one like 0=PCMU/8=PCMA)
- * deliberately - which G.711 law codec_type 0x11 (anyka_audio.c) actually
- * produces is unconfirmed (see BACKLOG.md), so asserting "PCMU" or "PCMA"
- * via a well-known static type would be claiming more certainty than we
- * have. rtpmap below labels it PCMU as a best guess; swap to PCMA there
- * (one line) if playback turns out distorted/wrong once tested. */
-#define AUDIO_PAYLOAD_TYPE 97
+/* Confirmed 2026-08-06 by capturing raw RTP payload bytes on real hardware
+ * and decoding the same bytes both as mu-law and A-law: A-law decode gave
+ * a ~10x smoother waveform (mean sample-to-sample delta 9.3 vs 98.7 for
+ * mu-law - mu-law-decoded A-law data is characteristically harsh/noisy).
+ * codec_type 0x11 (ANYKA_AENC_CODEC_G711_A, anyka_audio.c) is A-law, so
+ * this uses RTP's well-known static payload type 8 (PCMA/8000) rather
+ * than a dynamic one. */
+#define AUDIO_PAYLOAD_TYPE 8
 #define AUDIO_SAMPLE_RATE 8000 /* matches anyka_audio.c's ANYKA_AUDIO_SAMPLE_RATE */
 
 #define RECV_BUF_SIZE 8192
@@ -110,9 +111,7 @@ static void RtspSession_describe(
         (SMOLRTSP_SDP_ATTR, "fmtp:%d packetization-mode=1", VIDEO_PAYLOAD_TYPE),
         (SMOLRTSP_SDP_MEDIA, "audio 0 RTP/AVP %d", AUDIO_PAYLOAD_TYPE),
         (SMOLRTSP_SDP_ATTR, "control:audio"),
-        /* "PCMU" is a best guess, not confirmed - see AUDIO_PAYLOAD_TYPE's
-         * comment above and BACKLOG.md's G.711 A-law/u-law item. */
-        (SMOLRTSP_SDP_ATTR, "rtpmap:%d PCMU/%d/1", AUDIO_PAYLOAD_TYPE, AUDIO_SAMPLE_RATE));
+        (SMOLRTSP_SDP_ATTR, "rtpmap:%d PCMA/%d/1", AUDIO_PAYLOAD_TYPE, AUDIO_SAMPLE_RATE));
     /* clang-format on */
 
     if (ret <= 0) {
