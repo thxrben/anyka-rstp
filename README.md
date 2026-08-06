@@ -24,8 +24,10 @@ track, up to 4 simultaneous clients, and a minimal ONVIF layer
   yet confirmed working - see `docs/ptz_test_findings.md`.
 - No 2-way audio talk-back.
 
-See `BACKLOG.md` for what's deliberately deferred and why, and `docs/`
-for a per-library reference of the Anyka SDK calls this project uses.
+See `BACKLOG.md` for what's deliberately deferred and why, `docs/` for a
+per-library reference of the Anyka SDK calls this project uses, and
+`docs/hardware.md` for a general hardware reference (SoC, kernel modules,
+GPIOs, sensors) independent of this project's own code.
 
 ## Building
 
