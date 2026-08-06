@@ -446,15 +446,30 @@ int anyka_capture_init(const AnykaCaptureConfig *cfg) {
     ircut_switch(0);
     ir_led_set(0);
 
-    /* Bump encoder bitrate to reduce compression artifacts during motion.
-     * Motion blur from rolling shutter is inherent at 15fps, but a low
-     * bitrate makes it look worse by blurring edges further in the encoder's
-     * rate control. The stock config uses 700kbps for 1080p but our test
-     * showed the stock firmware produces much better motion rendering —
-     * possibly because the stock firmware's encoder params differ beyond
-     * just bitrate (e.g. profile, QP range, smart mode). We match the
-     * stock config's QP range and use a generous bitrate ceiling to let
-     * the VBR/CBR rate control allocate more bits to high-motion frames. */
+    /* Bitrate/QP tuning, 2026-08-06 (second pass) - the previous comment
+     * here claimed this "matches the stock config's QP range", which was
+     * never actually confirmed and turned out to be wrong: Ghidra
+     * research into the real ON-DEVICE anyka_cfg.ini (not a template)
+     * found the stock config runs minqp=38 (a much HIGHER floor) against
+     * a much LOWER bitrate ceiling (700/900 kbps target/max at 1080p,
+     * vs our 10/20 Mbps) and a longer GOP (60 vs our fps*2). The
+     * per-frame encode call path itself has zero motion-adaptive
+     * behavior in the real firmware either (smart_mode=0 on both sides,
+     * no motion-vector/VPSS feedback into QP or bitrate, confirmed via
+     * full decompile of app_video_vi_stream_do_venc) - so the user's
+     * "blocky specifically during panning" complaint is best explained
+     * by the QP FLOOR/CEILING GAP, not a hidden feature we're missing:
+     * with minqp=20, static-scene quality is high, so a sudden
+     * full-frame content change (panning defeats normal inter-frame
+     * redundancy) forces a big, visually jarring jump toward maxqp=49
+     * to stay in budget. Raising the floor (not all the way to the
+     * stock 38, which is tuned for a much lower bitrate target and
+     * would look overly compressed at rest here) narrows that gap so
+     * the motion-time compression is less visually jarring, while
+     * keeping our much more generous bitrate ceiling (unlike the stock
+     * device, this runs over a fast local network, not a constrained
+     * remote link, so being generous with bits is cheap). GOP length
+     * bumped closer to the stock value too, secondary effect. */
 
     /* Field layout/units verified against venc_check_and_format_param's
      * decompile (see AnykaEncodeParam in anyka_sdk.h) - in particular
@@ -466,13 +481,13 @@ int anyka_capture_init(const AnykaCaptureConfig *cfg) {
     enc.width = (uint16_t)cfg->width;
     enc.height = (uint16_t)cfg->height;
     enc.fps = (uint16_t)cfg->fps;
-    enc.goplen = (uint16_t)(cfg->fps * 2);
+    enc.goplen = 60;
     enc.bitrate_kbps = bitrate_kbps;
     enc.bitrate_max_kbps = (uint16_t)(bitrate_kbps * 2);
     enc.profile = ANYKA_PROFILE_MAIN;
     enc.br_mode = ANYKA_BR_MODE_VBR;
     enc.initqp = 35;
-    enc.minqp = 20;
+    enc.minqp = 30;
     enc.maxqp = 49;
     enc.jpeg_qlevel = 0;
     enc.chroma_mode = 1; /* 0 = monochrome/gray, 1 = color (NV12-order), 2 = color (NV21-order? — unverified, same orange/red as 1 when AWB was off) */
