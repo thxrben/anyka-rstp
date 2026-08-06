@@ -7,6 +7,23 @@ since the user was away and unable to answer in real time.
 
 ## Completed since this file was first written
 
+- **SD-card config file, NTP sync, real ONVIF auth - DONE (2026-08-06).**
+  Added `src/anyka_config.c`/`.h`: reads `/mnt/device_config.env` (plain
+  `KEY=value`, shared with `../update.nor.sh`, which now also sources it
+  for WiFi/autostart settings) for `NTP_SERVER`/`ONVIF_USER`/
+  `ONVIF_PASSWORD`. `prepare_sd_card.sh` now prompts for all of these and
+  generates the file. NTP sync shells out to on-device `ntpd -q` at
+  startup (real fix for the no-RTC-battery clock, previously a manual
+  `date -s` workaround). ONVIF auth (`src/onvif_auth.c`, new) implements
+  real WS-Security UsernameToken/PasswordDigest verification (from-scratch
+  SHA1+base64, verified against standard test vectors) - gated on
+  `ONVIF_USER` being set, open-access by default otherwise. See
+  `docs/device_config.md` for full details, including a real bug (a tag-name
+  substring collision that silently rejected ALL credentials, correct or
+  not) caught and fixed via the same schema-validating client test suite
+  used for the earlier Frigate ONVIF fix. NTP itself not yet tested
+  end-to-end (no NTP server address available yet - user offered one).
+
 - **Audio delivery over RTSP** - DONE (2026-08-06). `anyka_audio.c` is
   now wired into `rtsp_session.c` as a second RTP media track: SDP audio
   media section, a second `SmolRTSP_RtpTransport` (payload type 8=PCMA,
