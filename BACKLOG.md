@@ -25,6 +25,16 @@ since the user was away and unable to answer in real time.
   correctly advertises `PCMA/8000` (was incorrectly `PCMU` before this
   fix - would have produced distorted audio in any real client).
 
+- **Multi-client RTSP support** - DONE (2026-08-06), capped at 4
+  concurrent streams per explicit user request. `main.c`'s accept loop
+  now spawns a detached thread per client instead of blocking; a new
+  single producer thread (`media_broadcast.c`) pulls frames from the
+  SDK once and fans copies out to each client's own bounded queue,
+  since the SDK wrappers themselves are not safe for concurrent
+  callers. Verified end-to-end on real hardware: 4 simultaneous
+  `ffmpeg` clients streamed without errors, a 5th got a clean 503
+  rejection.
+
 ## Deferred features (decided NOT to build this session, or partially built)
 
 - **Two-way audio (talk-back/playback).** Not started. Needs `ak_ao_open`/
@@ -61,17 +71,6 @@ since the user was away and unable to answer in real time.
   servos have no physical safety stops and no one was available to watch
   the camera while testing, live actuation was ruled out for this
   session entirely. Safe to revisit next session WITH the user present.
-
-- **Multi-client RTSP support.** User mentioned this as a nice-to-have
-  mid-session ("you can also add multi-client support for the server,
-  multiple connections and stuff"). Currently `main.c`'s accept loop is
-  deliberately single-client-blocking (documented POC scope limitation in
-  `README.md`). Not attempted this session - would need either a
-  poll()/select()-based multiplexed accept loop or a thread-per-client
-  model (the latter would need the same kind of `pthread_mutex_t`
-  serialization around shared VI/VENC/audio state that `g_sdk_mutex`/
-  `g_audio_mutex` already provide for the day/night thread, extended to
-  cover concurrent client sessions too).
 
 ## Open questions for the user (no urgent blocker found this session - proceeding on reasonable defaults, but worth confirming later)
 
