@@ -16,15 +16,20 @@ ever changes.
 
 Confirmed working end to end on real hardware: color H.264 video,
 automatic day/night IR switching, G.711 A-law audio as a second RTP
-track, up to 4 simultaneous clients, and a minimal ONVIF layer
-(WS-Discovery + device/media/PTZ SOAP, see `src/onvif_server.h`).
+track, up to 4 simultaneous clients, a minimal ONVIF layer with real
+WS-Security authentication (WS-Discovery + device/media/PTZ SOAP, see
+`src/onvif_server.h`), an OSD timestamp overlay, and NTP-synced clock -
+all configurable via one plain file on the SD card
+(`docs/device_config.md`), no recompiling needed.
 
 ## Scope
 
 - TCP-interleaved RTP only (no UDP transport).
 - ONVIF is minimal, not spec-compliant - just enough for a basic
   client/NVR to discover the camera, get the RTSP URI, and drive PTZ
-  (see `src/onvif_server.h` for exactly what's implemented).
+  (see `src/onvif_server.h` for exactly what's implemented). Real
+  WS-Security auth is available (`docs/device_config.md`) but off by
+  default - open access until `ONVIF_USER` is configured.
 - PTZ: the ioctl protocol and safety-conservative move API
   (`src/anyka_ptz.c`) are implemented, but real motor movement is not
   yet confirmed working - see `docs/ptz_test_findings.md`.
