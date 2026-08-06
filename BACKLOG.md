@@ -5,19 +5,27 @@ Written during an autonomous session (2026-08-06, session id
 deferred features and open questions here instead of asking synchronously,
 since the user was away and unable to answer in real time.
 
-## Deferred features (decided NOT to build this session, or partially built)
+## Completed since this file was first written
 
-- **Audio delivery over RTSP.** `anyka_audio.c`/`.h` implements mic
-  capture + G.711 encode and is confirmed working on real hardware (see
-  `PROJECT_STATE.md` and memory `rtsp-poc-vi-dev-attr-crash-fix.md` round
-  22), but isn't wired into the RTSP session as a second media track yet.
-  Needs: an SDP audio media section in `RtspSession_describe`, a second
-  `SmolRTSP_RtpTransport` (own SSRC, payload type 0=PCMU or 8=PCMA, clock
-  rate 8000), a second branch in `RtspSession_setup` keyed off the request
-  URI (`/audio` vs `/video`), and polling `anyka_audio_get_frame` in the
-  per-connection loop in `rtsp_session.c` alongside video. Tracked as
-  TaskList item (see task list at time of writing, "Wire audio into RTSP
-  as a second media track").
+- **Audio delivery over RTSP** - DONE (2026-08-06). `anyka_audio.c` is
+  now wired into `rtsp_session.c` as a second RTP media track: SDP audio
+  media section, a second `SmolRTSP_RtpTransport` (payload type 8=PCMA,
+  clock rate 8000), URI-suffix routing in `RtspSession_setup` (`/audio`
+  vs `/video`), and non-blocking polling of `anyka_audio_get_frame` in
+  the per-connection loop alongside video. Verified end-to-end on real
+  hardware via `ffprobe`/`ffmpeg` against the live RTSP server (both
+  `h264` and `pcm_alaw` streams recognized and captured).
+
+- **G.711 A-law vs u-law** - DETERMINED (2026-08-06). Captured raw RTP
+  audio payload bytes from the live camera and decoded the same bytes
+  both as mu-law and A-law offline: A-law decode produced a ~10x
+  smoother waveform (mean sample-to-sample delta 9.3 vs 98.7), the
+  expected signature of correctly- vs incorrectly-decoded G.711.
+  `codec_type` 0x11 (`ANYKA_AENC_CODEC_G711_A`) is A-law. SDP now
+  correctly advertises `PCMA/8000` (was incorrectly `PCMU` before this
+  fix - would have produced distorted audio in any real client).
+
+## Deferred features (decided NOT to build this session, or partially built)
 
 - **Two-way audio (talk-back/playback).** Not started. Needs `ak_ao_open`/
   `ak_ao_send_frame`/`ak_ao_close` (`libplat_ao.so`) + `ak_adec_open`/
@@ -29,17 +37,6 @@ since the user was away and unable to answer in real time.
   all (it may be send-only) - needs checking before assuming a RECORD-style
   or interleaved-receive path is even possible without deeper SmolRTSP
   changes or a custom receive path.
-
-- **G.711 A-law vs u-law.** `anyka_audio.c` currently hardcodes
-  `ANYKA_AENC_CODEC_G711_A` (codec_type 0x11). The decompile of
-  `ak_aenc_open`'s codec dispatch (`FUN_00011ad4` in `libmpi_aenc.so`)
-  shows codec_type 0x11 and 0x12 both call the identical
-  `_SD_G711_Encode_login(0)` with no visible differentiating argument at
-  that call site - which one is actually A-law and which is u-law is
-  unresolved from static analysis alone. Determine empirically once RTSP
-  delivery exists: play the stream with `ffplay -f alaw ...` vs
-  `-f mulaw ...` and listen for which one is undistorted, or byte-compare
-  a known-tone capture against reference A-law/u-law encoding tables.
 
 - **ONVIF (full protocol implementation in our own binary).** Not
   started this session - see the "ONVIF SOAP" investigation section below
@@ -83,10 +80,6 @@ since the user was away and unable to answer in real time.
   the cost of losing the well-known static RTP payload type (would need a
   dynamic payload type + explicit `rtpmap` in SDP, same pattern already
   used for the H.264 video track)?
-- Priority order confirmation: is RTSP audio delivery (task above) or
-  2-way talk-back the more valuable next audio milestone? Capture+encode
-  alone (current state) is already useful for e.g. audio-triggered
-  recording/analysis even without full RTSP delivery.
 - For PTZ: is there a way to get a *visual* confirmation of motor travel
   limits (e.g. physical end-stop markings, a spec sheet, or the original
   Tuya app's own PTZ range) rather than relying solely on inferring safe
