@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 
 #include "anyka_audio.h"
+#include "media_broadcast.h"
 #include "rtsp_session.h"
 
 #include <smolrtsp.h>
@@ -49,6 +50,10 @@ typedef struct {
      * way. G.711 needs no NAL-style framing, so this talks straight to
      * SmolRTSP_RtpTransport_send_packet, no wrapper transport needed. */
     SmolRTSP_RtpTransport *audio_rtp;
+    /* Set on the first successful PLAY (see RtspSession_play) - this
+     * client's own queue in media_broadcast.c's fan-out, populated by the
+     * single shared producer thread. NULL until then. */
+    MediaSink *sink;
 } RtspSession;
 
 /* Plain helper (not part of the interface99 vtable machinery) so
@@ -68,6 +73,10 @@ static void rtsp_session_cleanup(RtspSession *self) {
     if (self->audio_rtp) {
         VTABLE(SmolRTSP_RtpTransport, SmolRTSP_Droppable).drop(self->audio_rtp);
         self->audio_rtp = NULL;
+    }
+    if (self->sink) {
+        media_sink_unregister(self->sink);
+        self->sink = NULL;
     }
 }
 
@@ -199,6 +208,16 @@ static void RtspSession_play(
     if (!self->have_session_id || self->nal == NULL) {
         smolrtsp_respond(ctx, SMOLRTSP_STATUS_BAD_REQUEST, "SETUP not completed");
         return;
+    }
+
+    if (!self->sink) {
+        self->sink = media_sink_register(self->nal != NULL, self->audio_rtp != NULL);
+        if (!self->sink) {
+            smolrtsp_respond(
+                ctx, SMOLRTSP_STATUS_SERVICE_UNAVAILABLE,
+                "Too many concurrent clients");
+            return;
+        }
     }
 
     self->streaming = true;
@@ -448,6 +467,7 @@ void rtsp_handle_client(int client_fd, const AnykaCaptureConfig *capture_cfg) {
         .rtp = NULL,
         .nal = NULL,
         .audio_rtp = NULL,
+        .sink = NULL,
     };
 
     int flags = fcntl(client_fd, F_GETFL, 0);
@@ -456,7 +476,13 @@ void rtsp_handle_client(int client_fd, const AnykaCaptureConfig *capture_cfg) {
     SmolRTSP_Writer writer = DYN(RobustFdWriter, SmolRTSP_Writer, &session.client_fd);
     SmolRTSP_Controller controller = DYN(RtspSession, SmolRTSP_Controller, &session);
 
-    static char buf[RECV_BUF_SIZE];
+    /* Was `static char buf[RECV_BUF_SIZE]` - fine for one process-wide
+     * client at a time (the original POC scope), but multiple client
+     * threads (2026-08-06, multi-client support) now run this function
+     * concurrently, so a shared static buffer would let them corrupt each
+     * other's in-flight request data. Stack-allocated per call/thread
+     * instead - RECV_BUF_SIZE (8192B) is small enough that this is fine. */
+    char buf[RECV_BUF_SIZE];
     size_t len = 0;
 
     for (;;) {
@@ -514,28 +540,21 @@ void rtsp_handle_client(int client_fd, const AnykaCaptureConfig *capture_cfg) {
             }
         }
 
-        if (session.streaming) {
+        if (session.streaming && session.sink) {
             uint8_t *data;
             size_t size;
             int is_keyframe;
-            int ret = anyka_capture_get_frame(&data, &size, &is_keyframe);
-            if (ret == 0) {
+            if (media_sink_pop_video(session.sink, &data, &size, &is_keyframe) == 0) {
                 send_encoded_frame(&session, data, size);
-                anyka_capture_release_frame();
-            } else if (ret < 0) {
-                fprintf(stderr, "rtsp: capture error, stopping stream\n");
-                session.streaming = false;
+                free(data);
             }
 
             if (session.audio_rtp != NULL) {
                 uint8_t *audio_data;
                 size_t audio_size;
-                /* block_retry=0: never stall video delivery/RTSP request
-                 * handling waiting on audio - see anyka_audio.h. */
-                int audio_ret = anyka_audio_get_frame(&audio_data, &audio_size, 0);
-                if (audio_ret == 0) {
+                if (media_sink_pop_audio(session.sink, &audio_data, &audio_size) == 0) {
                     send_encoded_audio_frame(&session, audio_data, audio_size);
-                    anyka_audio_release_frame();
+                    free(audio_data);
                 }
             }
         }

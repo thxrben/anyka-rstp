@@ -8,16 +8,23 @@
  *    (default 8554) - does not touch anyka_ipc, does not feed the hardware
  *    watchdog itself (anyka_ipc's own wdt_thread keeps doing that). This
  *    means a crash here can't brick anything or trigger the 15s hw reset.
- *  - One client at a time, blocking accept loop.
- *  - Video only, H.264, TCP-interleaved transport only.
+ *  - Multiple simultaneous clients (2026-08-06): each accepted connection
+ *    runs in its own detached thread (client_thread_main below); a single
+ *    shared producer thread (media_broadcast.c) pulls frames from the SDK
+ *    once and fans out copies to each client's own queue, since the SDK
+ *    wrappers themselves are single-current-frame singletons, not safe to
+ *    call from multiple threads directly.
+ *  - TCP-interleaved transport only (no UDP).
  */
 #include "anyka_audio.h"
 #include "anyka_capture.h"
+#include "media_broadcast.h"
 #include "rtsp_session.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +44,20 @@ static volatile sig_atomic_t g_shutdown = 0;
 static void on_sigint(int sig) {
     (void)sig;
     g_shutdown = 1;
+}
+
+typedef struct {
+    int client_fd;
+    AnykaCaptureConfig cfg;
+} ClientThreadArg;
+
+static void *client_thread_main(void *arg_ptr) {
+    ClientThreadArg *arg = arg_ptr;
+    rtsp_handle_client(arg->client_fd, &arg->cfg);
+    close(arg->client_fd);
+    fprintf(stderr, "anyka-rtsp-poc: client disconnected\n");
+    free(arg);
+    return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -86,19 +107,23 @@ int main(int argc, char **argv) {
      * mode anyka_capture_init left it in (day, IR-cut in, IR LED off). */
     anyka_capture_start_auto_daynight();
 
-    /* Audio capture+encode pipeline (2026-08-06) - now consumed directly
-     * by rtsp_session.c's per-connection loop as a second RTP media track
-     * (anyka_audio_get_frame with block_retry=0, non-blocking, so it never
-     * stalls video delivery). Deliberately NOT starting
-     * anyka_audio_start_test_thread() here anymore - it and the RTSP loop
-     * would both dequeue from the same ak_ai_/ak_aenc_ handles
-     * concurrently, corrupting/splitting the stream between two
-     * consumers. That function is kept in anyka_audio.c for standalone
-     * debugging (e.g. temporarily swapping it back in if the RTSP audio
-     * path itself is suspected of the problem), just not wired to run by
-     * default anymore. Non-fatal if init fails (video keeps working). */
+    /* Audio capture+encode pipeline (2026-08-06) - consumed by
+     * media_broadcast.c's single producer thread (below), not directly by
+     * client threads (see that file's header comment for why: the SDK
+     * wrappers are single-current-frame singletons, not safe for
+     * concurrent callers). Deliberately NOT starting
+     * anyka_audio_start_test_thread() here - it would race the broadcast
+     * producer thread for the same ak_ai_/ak_aenc_ handles. That function
+     * is kept in anyka_audio.c for standalone debugging, just not wired to
+     * run by default. Non-fatal if init fails (video keeps working). */
     if (anyka_audio_init() != 0) {
         fprintf(stderr, "anyka-rtsp-poc: audio init failed, continuing video-only\n");
+    }
+
+    if (media_broadcast_start() != 0) {
+        fprintf(stderr, "anyka-rtsp-poc: media broadcast thread failed to start, aborting\n");
+        anyka_capture_deinit();
+        return 1;
     }
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -124,7 +149,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (listen(listen_fd, 1) != 0) {
+    if (listen(listen_fd, 4) != 0) {
         perror("listen");
         close(listen_fd);
         anyka_capture_deinit();
@@ -151,12 +176,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "anyka-rtsp-poc: client connected from %s:%d\n",
                 inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
 
-        /* Single client at a time by construction (see README.md) - this
-         * blocks here until the client disconnects or tears down. */
-        rtsp_handle_client(client_fd, &cfg);
+        ClientThreadArg *arg = malloc(sizeof(*arg));
+        if (!arg) {
+            fprintf(stderr, "anyka-rtsp-poc: out of memory, dropping client\n");
+            close(client_fd);
+            continue;
+        }
+        arg->client_fd = client_fd;
+        arg->cfg = cfg;
 
-        close(client_fd);
-        fprintf(stderr, "anyka-rtsp-poc: client disconnected\n");
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, client_thread_main, arg) != 0) {
+            perror("anyka-rtsp-poc: pthread_create");
+            close(client_fd);
+            free(arg);
+            continue;
+        }
+        pthread_detach(tid);
     }
 
     fprintf(stderr, "anyka-rtsp-poc: shutting down\n");
