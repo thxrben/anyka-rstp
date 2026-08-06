@@ -35,6 +35,34 @@ since the user was away and unable to answer in real time.
   `ffmpeg` clients streamed without errors, a 5th got a clean 503
   rejection.
 
+- **Minimal ONVIF layer** - DONE (2026-08-06). Added `src/ws_discovery.c`
+  (WS-Discovery Probe/ProbeMatch over UDP multicast) and
+  `src/onvif_server.c` (SOAP over HTTP on port 8080: device info,
+  capabilities, media profile/stream URI, PTZ status/move/stop).
+  Deliberately not spec-compliant - substring-matched SOAP dispatch, only
+  the operations a basic client needs. Verified end-to-end on real
+  hardware (WS-Discovery round-trip + all SOAP operations tested via
+  curl/a raw multicast probe, zero errors). See `src/onvif_server.h` for
+  the exact operation list and the PTZ ContinuousMove safety deviation
+  (single bounded nudge instead of sustained motion - see below).
+
+- **PTZ motor control - read-only research completed further, plus a live
+  MOVE test** - PARTIALLY DONE (2026-08-06). Added `src/anyka_ptz.c`/`.h`
+  (safe, hard-capped relative-move API) and a standalone `ptz_test` CLI.
+  A follow-up Ghidra research pass fully traced the `_calibrated` flag
+  (see `docs/ptz_test_findings.md` for the full writeup) - confirmed
+  normal calibration is a no-op, but the fallback path is a blind
+  full-range sweep with no position feedback, and the move-issuing
+  functions have zero software range clamp. **A live MOVE test was run**
+  (user explicitly authorized unsupervised live testing) - the real
+  `ak_motor` kernel driver accepted MOVE ioctls without error but
+  produced no observable movement or kernel log output, most likely
+  because it requires its own INIT ioctl (never sent this boot, since
+  `anyka_ipc` isn't running) before honoring moves. Real PTZ movement is
+  still NOT confirmed working end-to-end - see `docs/ptz_test_findings.md`
+  for the full test log and why replicating the INIT ioctl was
+  deliberately not attempted (missing steps-per-degree constant).
+
 ## Deferred features (decided NOT to build this session, or partially built)
 
 - **Two-way audio (talk-back/playback).** Not started. Needs `ak_ao_open`/
@@ -48,29 +76,16 @@ since the user was away and unable to answer in real time.
   or interleaved-receive path is even possible without deeper SmolRTSP
   changes or a custom receive path.
 
-- **ONVIF (full protocol implementation in our own binary).** Not
-  started this session - see the "ONVIF SOAP" investigation section below
-  for what WAS done (read-only research in the *existing* `anyka_ipc`
-  binary, not our POC). Building actual ONVIF service endpoints
-  (authentication, device management, media, PTZ) into `anyka_rtsp_poc`
-  itself is a substantial undertaking not attempted this session.
+- **Full ONVIF spec compliance** (authentication/WS-Security, full WSDL
+  operation surface, real XML parsing instead of substring matching).
+  The minimal layer added this session (see above) is deliberately not
+  this - see `src/onvif_server.h` for exactly what's covered.
 
-- **PTZ motor control - live actuation.** Explicitly NOT done this
-  session, by design. Fully decompiled and documented the motor control
-  mechanism in `anyka_ipc` (see `SDK_API_NOTES.md`'s PTZ section, updated
-  2026-08-06) but did not issue any live motor-move commands: full ioctl
-  set confirmed (`0x40046d00`=init, `0x40046d40`=move, `0x40046d42`=stop,
-  `0x40046d43`=read status/position on `/dev/motor0`/`/dev/motor1`), but
-  **all movement is gated behind a `_calibrated` flag that this
-  investigation did not trace the origin of** - `platform_ptz_pan_to`
-  (renamed from `FUN_000239d8`) refuses to move at all if it's unset. No
-  explicit software-side degree/step range clamp was found in the actual
-  move-issuing code (`platform_ptz_issue_move`, renamed from
-  `FUN_00022558`) - if range limiting exists beyond the one-time init
-  values, it must live in the kernel driver, unconfirmed. Given the
-  servos have no physical safety stops and no one was available to watch
-  the camera while testing, live actuation was ruled out for this
-  session entirely. Safe to revisit next session WITH the user present.
+- **PTZ real movement** - the driver-level INIT step (steps-per-degree
+  conversion factor, `max_range` in driver units) is still not confirmed
+  - see `docs/ptz_test_findings.md`. Either run `anyka_ipc` first (so it
+  performs its own correctly-parameterized INIT) or resolve the missing
+  conversion factor through further reverse-engineering.
 
 ## Open questions for the user (no urgent blocker found this session - proceeding on reasonable defaults, but worth confirming later)
 
