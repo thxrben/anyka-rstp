@@ -87,7 +87,7 @@ fail:
     return -1;
 }
 
-int anyka_audio_get_frame(uint8_t **data, size_t *size) {
+int anyka_audio_get_frame(uint8_t **data, size_t *size, int block_retry) {
     if (g_have_pcm_frame || g_have_enc_frame) {
         fprintf(stderr, "anyka_audio: get_frame called before releasing the previous one\n");
         return -1;
@@ -96,7 +96,7 @@ int anyka_audio_get_frame(uint8_t **data, size_t *size) {
     pthread_mutex_lock(&g_audio_mutex);
 
     memset(&g_cur_pcm_frame, 0, sizeof(g_cur_pcm_frame));
-    int ret = ak_ai_get_frame((unsigned int)g_ai_handle, &g_cur_pcm_frame, 1);
+    int ret = ak_ai_get_frame((unsigned int)g_ai_handle, &g_cur_pcm_frame, block_retry);
     if (ret != 0) {
         pthread_mutex_unlock(&g_audio_mutex);
         static int fail_count = 0;
@@ -109,7 +109,8 @@ int anyka_audio_get_frame(uint8_t **data, size_t *size) {
     }
     g_have_pcm_frame = 1;
 
-    ret = ak_aenc_send_frame((unsigned int)g_aenc_handle, &g_cur_pcm_frame, 1);
+    ret = ak_aenc_send_frame(
+        (unsigned int)g_aenc_handle, &g_cur_pcm_frame, (unsigned int)(block_retry ? 1 : 0));
     if (ret != 0) {
         fprintf(stderr, "anyka_audio: ak_aenc_send_frame failed: 0x%x\n", ret);
         ak_ai_release_frame((unsigned int)g_ai_handle, &g_cur_pcm_frame);
@@ -121,7 +122,8 @@ int anyka_audio_get_frame(uint8_t **data, size_t *size) {
     g_have_pcm_frame = 0;
 
     memset(&g_cur_enc_frame, 0, sizeof(g_cur_enc_frame));
-    ret = ak_aenc_get_stream((unsigned int)g_aenc_handle, &g_cur_enc_frame, 1);
+    ret = ak_aenc_get_stream(
+        (unsigned int)g_aenc_handle, &g_cur_enc_frame, (unsigned int)(block_retry ? 1 : 0));
     pthread_mutex_unlock(&g_audio_mutex);
 
     if (ret != 0 || g_cur_enc_frame.data == NULL || g_cur_enc_frame.len == 0) {
@@ -178,7 +180,7 @@ static void *audio_test_thread(void *arg) {
     while (g_test_thread_active) {
         uint8_t *data;
         size_t size;
-        int ret = anyka_audio_get_frame(&data, &size);
+        int ret = anyka_audio_get_frame(&data, &size, 1);
         if (ret == 0) {
             frame_count++;
             total_bytes += size;

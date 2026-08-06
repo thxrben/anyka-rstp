@@ -2,6 +2,7 @@
  * plain C - needs this defined before any header pulls in <stdio.h>. */
 #define _GNU_SOURCE
 
+#include "anyka_audio.h"
 #include "rtsp_session.h"
 
 #include <smolrtsp.h>
@@ -21,6 +22,15 @@
 #define VIDEO_PAYLOAD_TYPE 96 /* dynamic RTP payload type */
 #define VIDEO_SAMPLE_RATE 90000 /* RTP clock rate for video, RFC standard */
 
+/* Dynamic payload type (not a well-known static one like 0=PCMU/8=PCMA)
+ * deliberately - which G.711 law codec_type 0x11 (anyka_audio.c) actually
+ * produces is unconfirmed (see BACKLOG.md), so asserting "PCMU" or "PCMA"
+ * via a well-known static type would be claiming more certainty than we
+ * have. rtpmap below labels it PCMU as a best guess; swap to PCMA there
+ * (one line) if playback turns out distorted/wrong once tested. */
+#define AUDIO_PAYLOAD_TYPE 97
+#define AUDIO_SAMPLE_RATE 8000 /* matches anyka_audio.c's ANYKA_AUDIO_SAMPLE_RATE */
+
 #define RECV_BUF_SIZE 8192
 
 typedef struct {
@@ -30,6 +40,14 @@ typedef struct {
     bool streaming;
     SmolRTSP_RtpTransport *rtp;
     SmolRTSP_NalTransport *nal;
+    /* Audio track - independent of rtp/nal above (own SSRC/sequence via
+     * its own SmolRTSP_RtpTransport instance). NULL if the client never
+     * SETUP'd the audio track (e.g. an RTSP client that doesn't parse our
+     * SDP's second media section, or one that only wants video) - the main
+     * loop skips sending audio in that case, video keeps working either
+     * way. G.711 needs no NAL-style framing, so this talks straight to
+     * SmolRTSP_RtpTransport_send_packet, no wrapper transport needed. */
+    SmolRTSP_RtpTransport *audio_rtp;
 } RtspSession;
 
 /* Plain helper (not part of the interface99 vtable machinery) so
@@ -45,6 +63,10 @@ static void rtsp_session_cleanup(RtspSession *self) {
     } else if (self->rtp) {
         VTABLE(SmolRTSP_RtpTransport, SmolRTSP_Droppable).drop(self->rtp);
         self->rtp = NULL;
+    }
+    if (self->audio_rtp) {
+        VTABLE(SmolRTSP_RtpTransport, SmolRTSP_Droppable).drop(self->audio_rtp);
+        self->audio_rtp = NULL;
     }
 }
 
@@ -85,7 +107,12 @@ static void RtspSession_describe(
         (SMOLRTSP_SDP_MEDIA, "video 0 RTP/AVP %d", VIDEO_PAYLOAD_TYPE),
         (SMOLRTSP_SDP_ATTR, "control:video"),
         (SMOLRTSP_SDP_ATTR, "rtpmap:%d H264/%d", VIDEO_PAYLOAD_TYPE, VIDEO_SAMPLE_RATE),
-        (SMOLRTSP_SDP_ATTR, "fmtp:%d packetization-mode=1", VIDEO_PAYLOAD_TYPE));
+        (SMOLRTSP_SDP_ATTR, "fmtp:%d packetization-mode=1", VIDEO_PAYLOAD_TYPE),
+        (SMOLRTSP_SDP_MEDIA, "audio 0 RTP/AVP %d", AUDIO_PAYLOAD_TYPE),
+        (SMOLRTSP_SDP_ATTR, "control:audio"),
+        /* "PCMU" is a best guess, not confirmed - see AUDIO_PAYLOAD_TYPE's
+         * comment above and BACKLOG.md's G.711 A-law/u-law item. */
+        (SMOLRTSP_SDP_ATTR, "rtpmap:%d PCMU/%d/1", AUDIO_PAYLOAD_TYPE, AUDIO_SAMPLE_RATE));
     /* clang-format on */
 
     if (ret <= 0) {
@@ -96,6 +123,18 @@ static void RtspSession_describe(
     smolrtsp_header(ctx, SMOLRTSP_HEADER_CONTENT_TYPE, "application/sdp");
     smolrtsp_body(ctx, CharSlice99_from_str(sdp_buf));
     smolrtsp_respond_ok(ctx);
+}
+
+/* Matches the "control:video"/"control:audio" SDP attributes above - the
+ * client appends that control value to the DESCRIBE request URI to form
+ * each track's SETUP URI, so checking the suffix is enough to route
+ * correctly without needing a full URL parse. */
+static bool uri_ends_with(CharSlice99 uri, const char *suffix) {
+    size_t suffix_len = strlen(suffix);
+    if (uri.len < suffix_len) {
+        return false;
+    }
+    return memcmp(uri.ptr + (uri.len - suffix_len), suffix, suffix_len) == 0;
 }
 
 static void RtspSession_setup(
@@ -136,8 +175,13 @@ static void RtspSession_setup(
         return;
     }
 
-    self->rtp = SmolRTSP_RtpTransport_new(transport, VIDEO_PAYLOAD_TYPE, VIDEO_SAMPLE_RATE);
-    self->nal = SmolRTSP_NalTransport_new(self->rtp);
+    if (uri_ends_with(req->start_line.uri, "audio")) {
+        self->audio_rtp =
+            SmolRTSP_RtpTransport_new(transport, AUDIO_PAYLOAD_TYPE, AUDIO_SAMPLE_RATE);
+    } else {
+        self->rtp = SmolRTSP_RtpTransport_new(transport, VIDEO_PAYLOAD_TYPE, VIDEO_SAMPLE_RATE);
+        self->nal = SmolRTSP_NalTransport_new(self->rtp);
+    }
 
     if (!self->have_session_id) {
         self->session_id = (uint64_t)rand();
@@ -281,6 +325,29 @@ static void send_encoded_frame(RtspSession *session, const uint8_t *data, size_t
 }
 
 /*
+ * G.711 has no bitstream framing (unlike H.264's NAL units) - each encoded
+ * chunk is just raw payload bytes, sent as a single RTP packet directly via
+ * SmolRTSP_RtpTransport_send_packet (no NalTransport wrapper needed/used
+ * for audio, see RtspSession.audio_rtp's comment). Marker bit set on every
+ * packet - RFC 3551 doesn't define a marker semantics for audio the way
+ * H.264 uses it for access-unit boundaries, and each packet already is a
+ * complete, independent unit.
+ */
+static void send_encoded_audio_frame(RtspSession *session, const uint8_t *data, size_t size) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const uint64_t now_us =
+        (uint64_t)now.tv_sec * 1000000ULL + (uint64_t)(now.tv_nsec / 1000);
+    const SmolRTSP_RtpTimestamp ts = SmolRTSP_RtpTimestamp_SysClockUs(now_us);
+
+    U8Slice99 payload = U8Slice99_new((uint8_t *)data, size);
+    if (SmolRTSP_RtpTransport_send_packet(
+            session->audio_rtp, ts, true, U8Slice99_new(NULL, 0), payload) == -1) {
+        perror("rtsp: failed to send RTP/audio packet");
+    }
+}
+
+/*
  * smolrtsp's own `smolrtsp_fd_writer` (src/writer/fd.c) does a single plain
  * `write()` call and returns whatever it returns; `SmolRTSP_TcpTransport_transmit`
  * (src/transport/tcp.c) then treats anything other than "wrote exactly the
@@ -381,6 +448,7 @@ void rtsp_handle_client(int client_fd, const AnykaCaptureConfig *capture_cfg) {
         .streaming = false,
         .rtp = NULL,
         .nal = NULL,
+        .audio_rtp = NULL,
     };
 
     int flags = fcntl(client_fd, F_GETFL, 0);
@@ -458,6 +526,18 @@ void rtsp_handle_client(int client_fd, const AnykaCaptureConfig *capture_cfg) {
             } else if (ret < 0) {
                 fprintf(stderr, "rtsp: capture error, stopping stream\n");
                 session.streaming = false;
+            }
+
+            if (session.audio_rtp != NULL) {
+                uint8_t *audio_data;
+                size_t audio_size;
+                /* block_retry=0: never stall video delivery/RTSP request
+                 * handling waiting on audio - see anyka_audio.h. */
+                int audio_ret = anyka_audio_get_frame(&audio_data, &audio_size, 0);
+                if (audio_ret == 0) {
+                    send_encoded_audio_frame(&session, audio_data, audio_size);
+                    anyka_audio_release_frame();
+                }
             }
         }
     }

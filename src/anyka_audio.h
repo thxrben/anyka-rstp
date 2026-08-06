@@ -4,12 +4,12 @@
  * for video. See anyka_sdk.h for what's confirmed vs. inferred about the
  * underlying calls.
  *
- * SCOPE (2026-08-06): this covers capture + encode only (camera mic ->
- * G.711 bytes) - a standalone, independently testable pipeline. It is NOT
- * yet wired into the RTSP session as a second media track (no SDP audio
- * section, no RTP audio transport) - see PROJECT_STATE.md/backlog for that
- * follow-up. Two-way talk-back (playback through the camera's speaker via
- * ak_ao_/ak_adec_ functions) is also not implemented yet - same backlog.
+ * SCOPE (2026-08-06): capture + encode (camera mic -> G.711 bytes), now
+ * consumed by rtsp_session.c as a second RTP media track (audio delivery
+ * over RTSP - confirmed wired up, see rtsp_session.c's audio_rtp field and
+ * send_encoded_audio_frame). Two-way talk-back (playback through the
+ * camera's speaker via ak_ao_/ak_adec_ functions) is NOT implemented yet -
+ * see BACKLOG.md.
  */
 #ifndef ANYKA_AUDIO_H
 #define ANYKA_AUDIO_H
@@ -21,12 +21,17 @@
  * Independent of anyka_capture_init - can be called before or after it. */
 int anyka_audio_init(void);
 
-/* Blocks briefly (up to ~320ms, see AnykaAudioFrame's block_retry comment
- * in anyka_sdk.h) for the next encoded audio frame. On success, *data/*size
- * point at raw G.711 bytes valid until anyka_audio_release_frame is
- * called. Returns 0 on success, -1 on error, 1 if no frame was ready
- * (caller should just retry). */
-int anyka_audio_get_frame(uint8_t **data, size_t *size);
+/* block_retry: 0 = try once, return immediately (1) if nothing is ready
+ * yet - use this from a loop that also has other time-sensitive work to
+ * do (e.g. the RTSP per-connection loop, which must keep servicing video
+ * frames/requests too). 1 = block briefly (up to ~320ms, see
+ * AnykaAudioFrame's comment in anyka_sdk.h) - fine for a dedicated
+ * audio-only thread with nothing else to do.
+ *
+ * On success, *data/*size point at raw G.711 bytes valid until
+ * anyka_audio_release_frame is called. Returns 0 on success, -1 on error,
+ * 1 if no frame was ready (caller should just retry later). */
+int anyka_audio_get_frame(uint8_t **data, size_t *size, int block_retry);
 
 /* Must be called after each successful anyka_audio_get_frame before the
  * next call. */

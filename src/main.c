@@ -86,14 +86,18 @@ int main(int argc, char **argv) {
      * mode anyka_capture_init left it in (day, IR-cut in, IR LED off). */
     anyka_capture_start_auto_daynight();
 
-    /* Audio capture+encode pipeline test (2026-08-06) - independently
-     * verifies the ak_ai_ and ak_aenc_ SDK calls work on real hardware.
-     * Not yet wired into RTSP delivery as a second media track (see
-     * anyka_audio.h's scope note) - just proves the pipeline out via
-     * logging for now. Non-fatal if it fails (video keeps working). */
-    if (anyka_audio_init() == 0) {
-        anyka_audio_start_test_thread();
-    } else {
+    /* Audio capture+encode pipeline (2026-08-06) - now consumed directly
+     * by rtsp_session.c's per-connection loop as a second RTP media track
+     * (anyka_audio_get_frame with block_retry=0, non-blocking, so it never
+     * stalls video delivery). Deliberately NOT starting
+     * anyka_audio_start_test_thread() here anymore - it and the RTSP loop
+     * would both dequeue from the same ak_ai_/ak_aenc_ handles
+     * concurrently, corrupting/splitting the stream between two
+     * consumers. That function is kept in anyka_audio.c for standalone
+     * debugging (e.g. temporarily swapping it back in if the RTSP audio
+     * path itself is suspected of the problem), just not wired to run by
+     * default anymore. Non-fatal if init fails (video keeps working). */
+    if (anyka_audio_init() != 0) {
         fprintf(stderr, "anyka-rtsp-poc: audio init failed, continuing video-only\n");
     }
 
