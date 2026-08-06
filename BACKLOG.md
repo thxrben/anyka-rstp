@@ -91,6 +91,55 @@ since the user was away and unable to answer in real time.
   for the full test log and why replicating the INIT ioctl was
   deliberately not attempted (missing steps-per-degree constant).
 
+- **PTZ wobble + inverted pan direction - FIXED (2026-08-06).** User
+  reported wobbly/jittery motion and backwards left/right after the
+  Frigate ONVIF fix started working. Root cause: `anyka_ptz_move_continuous`
+  unconditionally stopped and re-issued MOVE on every ONVIF `ContinuousMove`
+  call, but clients resend it repeatedly during one held button-press -
+  each resend was restarting the motor. Now tracks the in-flight direction
+  per axis and no-ops a repeated same-direction call. Pan direction fixed
+  via a per-axis sign correction in `anyka_ptz.c` (pan flipped, tilt
+  unchanged). Also removed the PTZ step-count cap entirely per explicit
+  user request ("you can turn off clamping").
+
+- **OSD timestamp overlay - DONE (2026-08-06).** Added `src/anyka_osd.c`/
+  `.h`, wrapping `libapp_osd_ex.so`'s text-rendering API
+  (reverse-engineered from `anyka_ipc`'s own `osd_thread` via Ghidra).
+  Renders the current date/time in the top-left corner, hardware-
+  composited (no per-frame cost, redrawn once/second). Verified visually
+  on real hardware via a captured frame - correct, unclipped timestamp.
+  Camera clock is also now synced from the dev machine at deploy time
+  (no RTC battery, otherwise stuck at 1980-01-01 every boot).
+
+- **Purple/washed-out daytime tint - FIXED (2026-08-06).** Root-caused via
+  Ghidra decompile of `anyka_ipc`'s real `set_video_day_night`: which
+  `ircut_switch()` GPIO state means "day" is driven by a config value
+  (`camera:day_ctrl` in `anyka_cfg.ini`), not a fixed constant - this
+  project had hardcoded day=0/night=1 without ever reading it. This
+  device's actual `day_ctrl=3` resolves to the OPPOSITE polarity
+  (day=1/night=0) - meaning every previous run was driving the IR-cut
+  relay into the night (filter-out, IR-passing) position while believing
+  it was in day mode. Fixed by replicating the real firmware's exact
+  resolution formula at startup. Verified visually - a comparison frame
+  showed unmistakable purple tint before, correct color after (e.g. a
+  green plant rendered as visibly purple/violet before this fix).
+
+- **Blocky video during PTZ panning - TUNED, not empirically re-verified
+  (2026-08-06).** Raised the encoder's `minqp` floor (20→30) and `goplen`
+  (fps*2→60) based on a Ghidra comparison against the real device's own
+  encoder config (`minqp=38` at a much lower bitrate target, `smart_mode=0`
+  confirmed on both sides - no hidden motion-adaptive feature exists in
+  either firmware). The real firmware's much higher QP floor narrows the
+  gap between static- and motion-scene quality, which should make a
+  panning transition look less visually jarring. Not empirically verified
+  during a real pan - automated ONVIF `ContinuousMove` calls issued during
+  this session did not produce observable physical movement in captured
+  test footage (the framing changes actually observed in other frames
+  during this session came from the user's own manual Frigate PTZ testing
+  between test windows, not this project's own scripted calls) - needs
+  real-world confirmation next time PTZ movement is confirmed working
+  during active use.
+
 ## Deferred features (decided NOT to build this session, or partially built)
 
 - **Two-way audio (talk-back/playback).** Not started. Needs `ak_ao_open`/
